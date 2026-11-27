@@ -1,0 +1,73 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Evanescia Twin Fox-Ear Silhouette Crest -->
+    <!-- Left Fox Ear Outer & Inner Tuft -->
+    <path
+        android:fillColor="#FF6B9D"
+        android:pathData="M33,27L46,40L36,46Z" />
+    <path
+        android:fillColor="#FFD4E4"
+        android:pathData="M35.5,31.5L43,39.5L37.5,43Z" />
+    <!-- Right Fox Ear Outer & Inner Tuft -->
+    <path
+        android:fillColor="#FF6B9D"
+        android:pathData="M75,27L72,46L62,40Z" />
+    <path
+        android:fillColor="#FFD4E4"
+        android:pathData="M72.5,31.5L70.5,43L65,39.5Z" />
+    <!-- Golden Ear Ornament Ring on Right Ear -->
+    <path
+        android:fillColor="#F5C76B"
+        android:pathData="M72,33L77,35L75.5,37L70.5,35Z" />
+
+    <!-- Floating Crimson-Sakura Petals -->
+    <path
+        android:fillColor="#CCFF85B0"
+        android:pathData="M31,56C34,53 38,54 39,58L36.5,58.5L36,61C32,60 30,58 31,56Z" />
+    <path
+        android:fillColor="#CCFF5C93"
+        android:pathData="M69,64C72,62 76,64 76,68L73.5,68L72.5,70.5C69,69 67.5,66 69,64Z" />
+    <path
+        android:fillColor="#B3B983FF"
+        android:pathData="M48,74C50.5,72 53.5,73 54,76L52,76.5L51.5,78.5C49,77.5 47,75.5 48,74Z" />
+
+    <!-- Signature Weapon: Diagonal Ruler-Blade (尺刀) -->
+    <!-- Hilt / Handle (Dark Obsidian + Crimson Wrap) -->
+    <path
+        android:fillColor="#2A1836"
+        android:pathData="M29,73L35,79L42,72L36,66Z" />
+    <path
+        android:fillColor="#FF5C93"
+        android:pathData="M31.5,74.5L33.5,76.5L39,71L37,69Z" />
+    <!-- Golden Tsuba Guard (鎏金刀镡) -->
+    <path
+        android:fillColor="#F5C76B"
+        android:pathData="M36,64L44,72L46.5,69.5L38.5,61.5Z" />
+
+    <!-- Main Blade Body (Frost Blossom White + Sakura Edge) -->
+    <path
+        android:fillColor="#FFF4F8"
+        android:pathData="M39.5,62.5L73,29L79,29L77,35L45.5,68.5Z" />
+    <path
+        android:fillColor="#FF4F8B"
+        android:pathData="M43,66L75.5,33.5L77,35L45.5,68.5Z" />
+
+    <!-- Precision Ruler Graduation Ticks along the Blade Spine (尺刀刻度) -->
+    <path
+        android:strokeColor="#99280614"
+        android:strokeWidth="1.3"
+        android:pathData="M46,56L48.8,58.8M50.5,51.5L52.5,53.5M55,47L58,50M59.5,42.5L61.5,44.5M64,38L67,41M68.5,33.5L70.5,35.5" />
+
+    <!-- 4-Pointed Elation Starlight Sparkles -->
+    <path
+        android:fillColor="#FFE29A"
+        android:pathData="M54,25L55.4,29.6L60,31L55.4,32.4L54,37L52.6,32.4L48,31L52.6,29.6Z" />
+    <path
+        android:fillColor="#FFB8D1"
+        android:pathData="M76,47L76.9,49.9L79.8,50.8L76.9,51.7L76,54.6L75.1,51.7L72.2,50.8L75.1,49.9Z" />
+</vector>

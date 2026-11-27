@@ -1,0 +1,9 @@
+#!/system/bin/sh
+# AgyDroid inner proot entrypoint shim (proot-launch)
+# Scrubs host loader variables (LD_LIBRARY_PATH / PROOT_*) upon entering the virtualized environment
+# so neither Termux packages nor /system/bin Android utilities inherit host loader paths.
+unset LD_LIBRARY_PATH
+unset PROOT_TMP_DIR
+unset PROOT_NO_SECCOMP
+unset PROOT_LOADER
+exec "$@"

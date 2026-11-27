@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Fox-Ear + Ruler-Blade Monochrome Status Bar Emblem -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M5,4L9.5,8.5L6,10.5ZM19,4L18,10.5L14.5,8.5ZM4.5,18.5L6.5,20.5L9,18L7,16ZM7.2,15.2L10,18L11,17L8.2,14.2ZM8.8,14.8L18.5,5.1L20.5,5.1L19.8,7.1L10.8,16.8Z" />
+</vector>

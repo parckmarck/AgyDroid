@@ -1,0 +1,5 @@
+#!/system/bin/sh
+# AgyDroid Android CLI URL Shim (termux-open -> xdg-open)
+set -eu
+SHIM_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec "$SHIM_DIR/xdg-open" "$@"

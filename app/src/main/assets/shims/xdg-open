@@ -1,0 +1,26 @@
+#!/system/bin/sh
+# AgyDroid Controlled URL Opener Shim (xdg-open)
+# Reports OAuth / browser URLs to host OAuthBridgeServer authenticated by single-use token.
+set -eu
+
+TARGET_URL="${1:-}"
+if [ -z "$TARGET_URL" ]; then
+    echo "Usage: xdg-open <url>" >&2
+    exit 1
+fi
+
+if [ -z "${AGY_OAUTH_BRIDGE_PORT:-}" ] || [ -z "${AGY_OAUTH_BRIDGE_TOKEN:-}" ]; then
+    echo "AgyDroid OAuth bridge is inactive; open manually: $TARGET_URL" >&2
+    exit 0
+fi
+
+if command -v curl >/dev/null 2>&1; then
+    curl -fsS --noproxy '*' \
+        -X POST \
+        -H "X-Agy-Bridge-Token: ${AGY_OAUTH_BRIDGE_TOKEN}" \
+        -H "Content-Type: text/plain; charset=utf-8" \
+        --data-binary "$TARGET_URL" \
+        "http://127.0.0.1:${AGY_OAUTH_BRIDGE_PORT}/open-url" >/dev/null
+else
+    echo "Open URL in browser: $TARGET_URL" >&2
+fi

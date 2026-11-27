@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">AgyDroid</string>
+    <string name="accessibility_service_label">AgyDroid 设备控制助手</string>
+    <string name="accessibility_service_description">仅在用户显式启用 V2 手机操控并通过宿主安全护栏校验时，辅助读取普通应用界面结构与执行分段手势。</string>
+</resources>

@@ -1,0 +1,111 @@
+# recipe	binary_packages	dpkg_version	license	kind	filename	url	sha256
+apt	apt	2.8.4	GPL-2.0	git-tag	apt-2.8.4.tar.gz	git+https://salsa.debian.org/apt-team/apt.git#tag=2.8.4&commit=4dde455f5e05fdc180bd677561540b7ba9cc198d&tree=bd792e895e703cb8550ec497269d2e82473fed02	60759ced162feb3da5561ff4832f0db96d8cb61476e2c5f49fc5c063c413b99f
+attr	attr	2.6.0	GPL-2.0	archive	attr-attr-2.6.0.tar.gz	http://download.savannah.gnu.org/releases/attr/attr-2.6.0.tar.gz	d42fa374513180bb48cb11a46696f488240e5124ff1e6ad88b0abff706985612
+bash	bash	5.3.20	GPL-3.0	archive	bash-bash-5.3.tar.gz	https://mirrors.kernel.org/gnu/bash/bash-5.3.tar.gz	0d5cd86965f869a26cf64f4b71be7b96f90a3ba8b3d74e27e8e9d9d5550f31ba
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_001.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-001	1f608434364af86b9b45c8b0ea3fb3b165fb830d27697e6cdfc7ac17dee3287f
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_002.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-002	e385548a00130765ec7938a56fbdca52447ab41fabc95a25f19ade527e282001
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_003.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-003	f245d9c7dc3f5a20d84b53d249334747940936f09dc97e1dcb89fc3ab37d60ed
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_004.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-004	9591d245045529f32f0812f94180b9d9ce9023f5a765c039b852e5dfc99747d0
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_005.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-005	cca1ef52dbbf433bc98e33269b64b2c814028efe2538be1e2c9a377da90bc99d
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_006.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-006	29119addefed8eff91ae37fd51822c31780ee30d4a28376e96002706c995ff10
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_007.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-007	c0976bbfffa1453c7cfdd62058f206a318568ff2d690f5d4fa048793fa3eb299
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_008.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-008	097cd723cbfb8907674ac32214063a3fd85282657ec5b4e544d2c0f719653fb4
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_009.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-009	eee30fe78a4b0cb2fe20e010e00308899cfc613e0774ebb3c8557a1552f24f8c
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_010.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-010	cf76f1cce2ea300c18bff9f002d21f280cc931acd17c28518110b93fe6e72569
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_011.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-011	0298df8f5ea2a31d3be43ed7d269c5b3c7c342dd5b570bea7f64d66dcbbe7531
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_012.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-012	d71379b39bebaedaf123414414e77fb458a0a43b9ad3116594c6df7ca6754573
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_013.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-013	042f9cda967e24bf4211944697441e93d06ff42b4b998629a98a1b249279f200
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_014.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-014	bd4360b401d38507e358783dcad8536a99c6789f0d3a5bd0cfb8c4a34144696c
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_015.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-015	55b79ceee2fc27f6767eed697e939a7eb2fe2a28c01556bd75f18d581014f46e
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_016.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-016	9ea29b266b7d24cb34d0ff3f1c4631e4d527bfe2d1ef15d17cdb924bf31ef767
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_017.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-017	443b927b45c1558ca72052410f8b8f6e5152b617ed707061a2781d4375b0d1c3
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_018.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-018	ae715d76c50341d7d7095e9a8d2eeed1ca9546152c2ac7289206f90cf30ac697
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_019.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-019	a25c581e4d0057dea3833918438a930e2e86ee4c6dc17fe15267b7f04cbc4e3d
+bash	bash	5.3.20	GPL-3.0	patch	bash-bash_patch_020.patch	https://mirrors.kernel.org/gnu/bash/bash-5.3-patches/bash53-020	df217ed3a9122aa2286d9b67bbe348661b6a9db262b580c29150dae55d532896
+ca-certificates	ca-certificates	1:2026.11.05-1	MPL-2.0	archive	ca-certificates-cacert-2026-11-05.pem	https://curl.se/ca/cacert-2026-11-05.pem	427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285
+command-not-found	command-not-found	3.5.0-19	Apache-2.0	archive	command-not-found-v3.5.0.tar.gz	https://github.com/termux/command-not-found/archive/refs/tags/v3.5.0.tar.gz	1c3681c9c5046a2f9ecaa250361e78cdc30ba2baabc0dfa11accfb6982721b13
+coreutils	coreutils	9.12	GPL-3.0	archive	coreutils-coreutils-9.12.tar.xz	https://mirrors.kernel.org/gnu/coreutils/coreutils-9.12.tar.xz	a480198559733e9b3da999e90543ac6f888a2caa544d8d664c5a1f17e528e210
+dash	dash	0.5.13.5	BSD 3-Clause	archive	dash-dash_0.5.13.5.orig.tar.gz	https://deb.debian.org/debian/pool/main/d/dash/dash_0.5.13.5.orig.tar.gz	40090101a2a491f13e901d3d48e90414f26634628b9bfff35ff540363c227a7d
+debianutils	debianutils	5.24	GPL-2.0	archive	debianutils-debianutils_5.24.tar.xz	https://deb.debian.org/debian/pool/main/d/debianutils/debianutils_5.24.tar.xz	bf79c301ad48e82ddb09d8c0770f6d44294ee9529ae5e54164072f7bf5c57016
+dialog	dialog	1.3-20260721-0	LGPL-2.1	archive	dialog-dialog-1.3-20260721.tgz	https://invisible-mirror.net/archives/dialog/dialog-1.3-20260721.tgz	62bdf59057d4f760a1cc2217827f07887b4a3eebf694c25eacd4803d2171cdc6
+diffutils	diffutils	3.12-2	GPL-3.0	archive	diffutils-diffutils-3.12.tar.xz	https://mirrors.kernel.org/gnu/diffutils/diffutils-3.12.tar.xz	7c8b7f9fc8609141fdea9cece85249d308624391ff61dedaf528fcb337727dfd
+dos2unix	dos2unix	7.5.7	BSD 2-Clause	archive	dos2unix-dos2unix-7.5.7.tar.gz	https://waterlander.net/dos2unix/files/dos2unix-7.5.7.tar.gz	669ee27120ae71589f638fe3a167d6ea54f8633f5ab1b282551bd7a7c9510dfa
+dpkg	dpkg	1.22.6-5	GPL-2.0	archive	dpkg-1.22.6.tar.gz	https://github.com/guillemj/dpkg/archive/refs/tags/1.22.6.tar.gz	6a75af618c58d83932c3e0ae5259ffc9168b0f024026bcbc8215ed9aa7594e94
+ed	ed	1.22.6	GPL-2.0	archive	ed-ed-1.22.6.tar.lz	https://mirrors.kernel.org/gnu/ed/ed-1.22.6.tar.lz	3f33b22135219c39c3c695f7b7171c2567d3e2a17c798c0a90607320cbb268f2
+findutils	findutils	4.11.0	GPL-3.0	archive	findutils-findutils-4.11.0.tar.xz	https://mirrors.kernel.org/gnu/findutils/findutils-4.11.0.tar.xz	bfd19cb06cc71f3352d567e90284d8cdac02ac89774bbeadf0b533b0c11432fd
+gawk	gawk	5.4.1	GPL-3.0	archive	gawk-gawk-5.4.1.tar.xz	https://mirrors.kernel.org/gnu/gawk/gawk-5.4.1.tar.xz	07f6f7342b7febe4313fc2c2542ad93d64fe20ad8717200109f105a826f5fd37
+gnupg	gpgv	2.5.24	GPL-3.0	archive	gnupg-gnupg-2.5.24.tar.bz2	https://www.gnupg.org/ftp/gcrypt/gnupg/gnupg-2.5.24.tar.bz2	bf149d01a2b9fcc0e4589b8ae8697d3d5c557ea48ed95a3fa55dd3b1187e6039
+grep	grep	3.12-3	GPL-3.0	archive	grep-grep-3.12.tar.xz	https://mirrors.kernel.org/gnu/grep/grep-3.12.tar.xz	2649b27c0e90e632eadcd757be06c6e9a4f48d941de51e7c0f83ff76408a07b9
+gzip	gzip	1.15	GPL-3.0	archive	gzip-gzip-1.15.tar.xz	https://mirrors.kernel.org/gnu/gzip/gzip-1.15.tar.xz	9aa0cc780dec156b8282844833b342ab7cb08c25d2cd9a1869cdd0df31deff48
+inetutils	inetutils	2.8-1	GPL-3.0	archive	inetutils-inetutils-2.8.tar.gz	https://mirrors.kernel.org/gnu/inetutils/inetutils-2.8.tar.gz	57b3cf4f77555992881e5ba2a09a63b05aa2c56342a60ed4305b5f45938390b5
+less	less	710	GPL-3.0, custom	archive	less-less-710.tar.gz	https://www.greenwoodsoftware.com/less/less-710.tar.gz	d1008fb78dcae1323ddab664bcb352a61f022b1b131bd8018548e021d975ec7a
+libacl	libacl	2.4.0	LGPL-2.1, GPL-2.0	archive	libacl-acl-2.4.0.tar.gz	https://download.savannah.gnu.org/releases/acl/acl-2.4.0.tar.gz	73c853c3d44e1f693e5a96a986f1bd19d3d0dac2c7d453e796177774bc4e5f6a
+libandroid-glob	libandroid-glob	0.6-3	BSD 3-Clause	termux-inline	packages/libandroid-glob	-	-
+libandroid-posix-semaphore	libandroid-posix-semaphore	0.1-4	MIT	termux-inline	packages/libandroid-posix-semaphore	-	-
+libandroid-selinux	libandroid-selinux	14.0.0.11-1	Public Domain	git-tag	libandroid-selinux-1cbcdf624c248c66cd6153311d3e681ba1f9ff2a.tar.gz	git+https://android.googlesource.com/platform/external/selinux#tag=android-14.0.0_r11&commit=1cbcdf624c248c66cd6153311d3e681ba1f9ff2a&tree=b900913a09b6c9832c62daf414b87b747e06620d	df072f1932f27b1ded4b359e5d10b60e885388881810d53a7f7aed665fdc1373
+libandroid-support	libandroid-support	29-1	Apache-2.0, MIT	archive	libandroid-support-0-v29.tar.gz	https://github.com/termux/libandroid-support/archive/refs/tags/v29.tar.gz	8f74ce0f9cf70ec29f548696c248cac0ba560a2d8916a0fe1cf9316d5f167a80
+libandroid-support	libandroid-support	29-1	Apache-2.0, MIT	archive	libandroid-support-1-v4.tar.gz	https://github.com/termux/wcwidth/archive/refs/tags/v4.tar.gz	08489e00f797ffb3b71f9c1894c83e5ebe12c90a2ee0e1f9dc7c6eb29a2ff1a8
+libassuan	libassuan	3.0.2-1	GPL-2.0	archive	libassuan-libassuan-3.0.2.tar.bz2	https://www.gnupg.org/ftp/gcrypt/libassuan/libassuan-3.0.2.tar.bz2	d2931cdad266e633510f9970e1a2f346055e351bb19f9b78912475b8074c36f6
+libbz2	bzip2,libbz2	1.0.8-8	BSD	archive	libbz2-bzip2-1.0.8.tar.xz	https://fossies.org/linux/misc/bzip2-1.0.8.tar.xz	47fd74b2ff83effad0ddf62074e6fad1f6b4a77a96e121ab421c20a216371a1f
+libc++	libc++	30	NCSA	ndk-prebuilt-permissive	-	https://dl.google.com/android/repository/android-ndk-r30-linux.zip	753611f410d002cfcd3f3dc2ef49aad532089d3180b436c060a90bf0fcb64df2
+libcap-ng	libcap-ng	2:0.9.6	LGPL-2.1	archive	libcap-ng-v0.9.6.tar.gz	https://github.com/stevegrubb/libcap-ng/archive/refs/tags/v0.9.6.tar.gz	399040138e0ca62fa2bcabd63da9af4431a246ef7a654561a0ca3cb00010a539
+libcurl	curl,libcurl	8.23.0	MIT	archive	libcurl-curl-8.23.0.tar.xz	https://github.com/curl/curl/releases/download/curl-8_23_0/curl-8.23.0.tar.xz	8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5
+libevent	libevent	2.1.13	BSD 3-Clause	archive	libevent-release-2.1.13-stable.tar.gz	https://github.com/libevent/libevent/archive/refs/tags/release-2.1.13-stable.tar.gz	1a0885e17dc78afbaeddf13cf849f9238bbc24acdc178464a0d1934d7c5ffbd5
+libffi	libffi	3.8.0	MIT	archive	libffi-libffi-3.8.0.tar.gz	https://github.com/libffi/libffi/releases/download/v3.8.0/libffi-3.8.0.tar.gz	7da3e2d9a171eb0a038f592ecad3ff2bb2550f3496d87b3b29ad0cf4430c0db4
+libgcrypt	libgcrypt	1.12.4	GPL-2.0, LGPL-2.1, BSD 3-Clause, MIT, Public Domain	archive	libgcrypt-libgcrypt-1.12.4.tar.bz2	https://www.gnupg.org/ftp/gcrypt/libgcrypt/libgcrypt-1.12.4.tar.bz2	d77f68f48879510e79a2f65977ccc68981781ea0923e5bdffac2a193ea3d660e
+libgmp	libgmp	6.3.0-2	LGPL-3.0	archive	libgmp-gmp-6.3.0.tar.xz	https://mirrors.kernel.org/gnu/gmp/gmp-6.3.0.tar.xz	a3c2b80201b89e68616f4ad30bc66aee4927c3ce50e33929ca819d5c43538898
+libgnutls	libgnutls	3.8.13-1	LGPL-2.1, GPL-3.0	archive	libgnutls-gnutls-3.8.13.tar.xz	https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-3.8.13.tar.xz	ffed8ec1bf09c2426d4f14aae377de4753b53e537d685e604e99a8b16ca9c97e
+libgpg-error	libgpg-error	1.61	LGPL-2.1	archive	libgpg-error-libgpg-error-1.61.tar.bz2	https://www.gnupg.org/ftp/gcrypt/libgpg-error/libgpg-error-1.61.tar.bz2	7a85413f2bc354f4f8aa832b718af122e48965e9e0eb9012ee659c13c6385c93
+libiconv	libiconv	1.19.1	LGPL-2.1, GPL-3.0	archive	libiconv-libiconv-1.19.1.tar.gz	https://mirrors.kernel.org/gnu/libiconv/libiconv-1.19.1.tar.gz	9a06844846d664d7122161700c10a64480d7c7bcead3091925a785b38c91edab
+libidn2	libidn2	2.3.8-1	LGPL-3.0, GPL-2.0, GPL-3.0	archive	libidn2-libidn2-2.3.8.tar.gz	https://mirrors.kernel.org/gnu/libidn/libidn2-2.3.8.tar.gz	f557911bf6171621e1f72ff35f5b1825bb35b52ed45325dcdee931e5d3c0787a
+liblz4	liblz4	1.11.1	GPL-2.0	archive	liblz4-v1.11.1.tar.gz	https://github.com/lz4/lz4/archive/refs/tags/v1.11.1.tar.gz	683fed08a844ad012196381e40badf80c0bbe4962959761416d41c9e67d77ec7
+liblzma	liblzma,xz-utils	5.8.4	LGPL-2.1, GPL-2.0, GPL-3.0	archive	liblzma-xz-5.8.4.tar.xz	https://github.com/tukaani-project/xz/releases/download/v5.8.4/xz-5.8.4.tar.xz	4ce24038fd4221e0d13bc1a2de7a4db56e90b92b3bf75321f6c14be73f65de4b
+libmagic	libmagic	5.48-3	BSD 2-Clause	archive	libmagic-file-5.48.tar.gz	https://astron.com/pub/file/file-5.48.tar.gz	ed14656883b23a364b4057c05595d93252da9bc473d30106519519d0da141283
+libmd	libmd	1.3.0	custom	archive	libmd-libmd-1.3.0.tar.xz	https://archive.hadrons.org/software/libmd/libmd-1.3.0.tar.xz	fc0f1eb6b6766470326f2c014693809190e67dba84274a6fbae9d4912d066706
+libmpfr	libmpfr	4.2.2	LGPL-3.0	archive	libmpfr-mpfr-4.2.2.tar.xz	https://mirrors.kernel.org/gnu/mpfr/mpfr-4.2.2.tar.xz	b67ba0383ef7e8a8563734e2e889ef5ec3c3b898a01d00fa0a6869ad81c6ce01
+libnettle	libnettle	4.0+really3.10.2	GPL-2.0, LGPL-3.0	archive	libnettle-nettle-3.10.2.tar.gz	https://mirrors.kernel.org/gnu/nettle/nettle-3.10.2.tar.gz	fe9ff51cb1f2abb5e65a6b8c10a92da0ab5ab6eaf26e7fc2b675c45f1fb519b5
+libnghttp2	libnghttp2	1.71.0	MIT	archive	libnghttp2-nghttp2-1.71.0.tar.xz	https://github.com/nghttp2/nghttp2/releases/download/v1.71.0/nghttp2-1.71.0.tar.xz	c0f55121d88650e4b9227aec28cebaf664d2417ca60fe70be0f8d38829f52116
+libnghttp3	libnghttp3	1.19.0	MIT	archive	libnghttp3-nghttp3-1.19.0.tar.xz	https://github.com/ngtcp2/nghttp3/releases/download/v1.19.0/nghttp3-1.19.0.tar.xz	228e17f5cc3d4de7bfced9912bd09de30e7f45741cc47503cf88d3fa9209e155
+libngtcp2	libngtcp2	1.26.0	MIT	archive	libngtcp2-ngtcp2-1.26.0.tar.gz	https://github.com/ngtcp2/ngtcp2/releases/download/v1.26.0/ngtcp2-1.26.0.tar.gz	85174d674e7f8fd911a827c6e483fd417b21b1f54d7853dac464cee446c8d35f
+libnpth	libnpth	1.8	LGPL-2.0	archive	libnpth-npth-1.8.tar.bz2	https://www.gnupg.org/ftp/gcrypt/npth/npth-1.8.tar.bz2	8bd24b4f23a3065d6e5b26e98aba9ce783ea4fd781069c1b35d149694e90ca3e
+libssh2	libssh2	1.11.1-2	BSD 3-Clause	archive	libssh2-libssh2-1.11.1.tar.gz	https://www.libssh2.org/download/libssh2-1.11.1.tar.gz	d9ec76cbe34db98eec3539fe2c899d26b0c837cb3eb466a56b0f109cabf658f7
+libtasn1	libtasn1	4.21.0	LGPL-2.1	archive	libtasn1-libtasn1-4.21.0.tar.gz	https://mirrors.kernel.org/gnu/libtasn1/libtasn1-4.21.0.tar.gz	1d8a444a223cc5464240777346e125de51d8e6abf0b8bac742ac84609167dc87
+libtirpc	libtirpc	1.3.8	BSD	archive	libtirpc-libtirpc-1.3.8.tar.bz2	https://downloads.sourceforge.net/project/libtirpc/libtirpc/1.3.8/libtirpc-1.3.8.tar.bz2	8839959bfcc7a0f4c609d8e4f53f1c67ae33de23775ec35beb39ff15adf11920
+libunbound	libunbound	1.26.2	BSD 3-Clause	archive	libunbound-unbound-1.26.2.tar.gz	https://nlnetlabs.nl/downloads/unbound/unbound-1.26.2.tar.gz	d8ee7aa6bbb3ff1be7d9e57637d0d0ec2f18273a8efff1a0afe2c665858b96f7
+libunistring	libunistring	1.5	LGPL-3.0, GPL-2.0	archive	libunistring-libunistring-1.5.tar.xz	https://mirrors.kernel.org/gnu/libunistring/libunistring-1.5.tar.xz	fe89007a8a414ae4790b816b86859e877d3ab135db3c37f06541ff7e85ac344b
+lsof	lsof	4.99.7	custom	archive	lsof-lsof-4.99.7.tar.gz	https://github.com/lsof-org/lsof/archive/refs/tags/4.99.7/lsof-4.99.7.tar.gz	bac1b0acbc50aede42fc97dffaa0b0475e97973e36a6351de5f349c6155afc68
+nano	nano	9.3	GPL-3.0	archive	nano-nano-9.3.tar.xz	https://nano-editor.org/dist/latest/nano-9.3.tar.xz	a9affc52c9596ee0682bcdd4ceb3c0b235eb221d83d733dfd9b0dff45897cb0d
+ncurses	ncurses	6.6.20260307+really6.5.20250830	MIT	archive	ncurses-0-5f58399b2de47ed14bdfe3a0cb149293b27893d5.tar.gz	https://github.com/ThomasDickey/ncurses-snapshots/archive/5f58399b2de47ed14bdfe3a0cb149293b27893d5.tar.gz	28cd102efe6a2610e830cc79cf270da6ff0427b2022900a9a36d2761522f9576
+ncurses	ncurses	6.6.20260307+really6.5.20250830	MIT	archive	ncurses-1-rxvt-unicode-9.31.tar.bz2	https://dist.schmorp.de/rxvt-unicode/Attic/rxvt-unicode-9.31.tar.bz2	aaa13fcbc149fe0f3f391f933279580f74a96fd312d6ed06b8ff03c2d46672e8
+ncurses	ncurses	6.6.20260307+really6.5.20250830	MIT	archive	ncurses-2-kitty-0.50.0.tar.xz	https://github.com/kovidgoyal/kitty/releases/download/v0.50.0/kitty-0.50.0.tar.xz	01f20d0b253af0a7e041394a501adc83483f2eee01faf607a933c028343ab71a
+ncurses	ncurses	6.6.20260307+really6.5.20250830	MIT	archive	ncurses-3-v0.17.0.tar.gz	https://github.com/alacritty/alacritty/archive/refs/tags/v0.17.0.tar.gz	38d6527d346cda5c6049332a1f3338a89ea66cd7981b54d4c3ce801b392496f8
+ncurses	ncurses	6.6.20260307+really6.5.20250830	MIT	archive	ncurses-4-1.28.0.tar.gz	https://codeberg.org/dnkl/foot/archive/1.28.0.tar.gz	4296be402b5684d049534598e69db92b918f92beac9dab76b585207045f0b037
+net-tools	net-tools	2.10.0-1	GPL-2.0	archive	net-tools-net-tools-2.10.tar.xz	https://downloads.sourceforge.net/project/net-tools/net-tools-2.10.tar.xz	b262435a5241e89bfa51c3cabd5133753952f7a7b7b93f32e08cb9d96f580d69
+openssl	openssl	1:3.6.5	Apache-2.0	archive	openssl-openssl-3.6.5.tar.gz	https://github.com/openssl/openssl/releases/download/openssl-3.6.5/openssl-3.6.5.tar.gz	a2157c2830efdec3788939b00c9b0638306d3f0bbb76dc4832ee503bb397df98
+p11-kit	p11-kit	0.26.6	BSD 3-Clause	archive	p11-kit-p11-kit-0.26.6.tar.xz	https://github.com/p11-glue/p11-kit/releases/download/0.26.6/p11-kit-0.26.6.tar.xz	5fda95dc89964af32dbd8e01b139c166717cf96c4fee3d601bcd60bdb23d23c6
+patch	patch	2.8.1	GPL-2.0	archive	patch-patch-2.8.1.tar.xz	https://mirrors.kernel.org/gnu/patch/patch-2.8.1.tar.xz	3240c7959c5347c8ed347e3c4201c0337bf4240d5cf09d68889e58eeaba30e17
+pcre2	pcre2	10.49	BSD 3-Clause	archive	pcre2-pcre2-10.49.tar.bz2	https://github.com/PCRE2Project/pcre2/releases/download/pcre2-10.49/pcre2-10.49.tar.bz2	53c156e1ba416a20da8e65395daa132da0d80e76910424caca3fcdae7831d384
+procps	procps	4.0.7-2	LGPL-2.0	archive	procps-procps-ng-4.0.7.tar.xz	https://downloads.sourceforge.net/project/procps-ng/Production/procps-ng-4.0.7.tar.xz	9d2021f47a4501c667862c9942a92d1953694b21d11bcd1702e83eb594e3d67d
+psmisc	psmisc	23.7-1	GPL-2.0	archive	psmisc-psmisc-23.7.tar.xz	https://downloads.sourceforge.net/project/psmisc/psmisc/psmisc-23.7.tar.xz	58c55d9c1402474065adae669511c191de374b0871eec781239ab400b907c327
+readline	readline	8.3.6	GPL-3.0	archive	readline-readline-8.3.tar.gz	https://mirrors.kernel.org/gnu/readline/readline-8.3.tar.gz	fe5383204467828cd495ee8d1d3c037a7eba1389c22bc6a041f627976f9061cc
+readline	readline	8.3.6	GPL-3.0	patch	readline-readline_patch_001.patch	https://mirrors.kernel.org/gnu/readline/readline-8.3-patches/readline83-001	21f0a03106dbe697337cd25c70eb0edbaa2bdb6d595b45f83285cdd35bac84de
+readline	readline	8.3.6	GPL-3.0	patch	readline-readline_patch_002.patch	https://mirrors.kernel.org/gnu/readline/readline-8.3-patches/readline83-002	e27364396ba9f6debf7cbaaf1a669e2b2854241ae07f7eca74ca8a8ba0c97472
+readline	readline	8.3.6	GPL-3.0	patch	readline-readline_patch_003.patch	https://mirrors.kernel.org/gnu/readline/readline-8.3-patches/readline83-003	72dee13601ce38f6746eb15239999a7c56f8e1ff5eb1ec8153a1f213e4acdb29
+readline	readline	8.3.6	GPL-3.0	patch	readline-readline_patch_004.patch	https://mirrors.kernel.org/gnu/readline/readline-8.3-patches/readline83-004	1f189c4566aa35950964647b9ec3be1a821e42b86048129c63eb7f9d4d2f5a74
+readline	readline	8.3.6	GPL-3.0	patch	readline-readline_patch_005.patch	https://mirrors.kernel.org/gnu/readline/readline-8.3-patches/readline83-005	5481adbe161c9f6ba972c74db9e18c7aa351d3df3035cc4a673a1aa06247d1c6
+readline	readline	8.3.6	GPL-3.0	patch	readline-readline_patch_006.patch	https://mirrors.kernel.org/gnu/readline/readline-8.3-patches/readline83-006	4ebd261a608287796e171af0ea9af5a1e3122e46672accda2484b6698c47c1a4
+resolv-conf	resolv-conf	1.3	Public Domain	termux-inline	packages/resolv-conf	-	-
+sed	sed	4.10	GPL-3.0	archive	sed-sed-4.10.tar.xz	https://mirrors.kernel.org/gnu/sed/sed-4.10.tar.xz	b8e72182b2ec96a3574e2998c47b7aaa64cc20ce000d8e9ac313cc07cecf28c7
+tar	tar	1.35-3	GPL-3.0	archive	tar-tar-1.35.tar.xz	https://mirrors.kernel.org/gnu/tar/tar-1.35.tar.xz	4d62ff37342ec7aed748535323930c7cf94acf71c3591882b26a7ea50f3edc16
+termux-am	termux-am	0.8.1	Apache-2.0	archive	termux-am-v0.8.1.tar.gz	https://github.com/termux/TermuxAm/archive/refs/tags/v0.8.1.tar.gz	bdfd0c9f1c544a779be0a73393580f75303818775f3396c6b93adc7d5ba6116e
+termux-am-socket	termux-am-socket	1.5.0-1	GPL-3.0	archive	termux-am-socket-1.5.0.tar.gz	https://github.com/termux/termux-am-socket/archive/refs/tags/1.5.0.tar.gz	5175023c7fd675492451a72d06b75c772f257685b69fe117227bae5a5e6f5494
+termux-core	termux-core	0.4.0-1	MIT	archive	termux-core-v0.4.0.tar.gz	https://github.com/termux/termux-core-package/archive/refs/tags/v0.4.0.tar.gz	af6299f341292ca98d1748a06e342fe29fbc9eb485a7c1ba5c9f91ba72b4f44a
+termux-exec	termux-exec	1:2.5.0-1	Apache-2.0	archive	termux-exec-v2.5.0.tar.gz	https://github.com/termux/termux-exec-package/archive/refs/tags/v2.5.0.tar.gz	5c5eeb1565ad4379ce227ee3017f9fe88611c03ca91f00b8a3fadcf6f7396f51
+termux-keyring	termux-keyring	3.14	Apache-2.0	termux-inline	packages/termux-keyring	-	-
+termux-licenses	termux-licenses	2.2	GPL-3.0	termux-inline	packages/termux-licenses	-	-
+termux-tools	termux-tools	1.46.0+really1.45.0-1	GPL-3.0	archive	termux-tools-v1.45.0.tar.gz	https://github.com/termux/termux-tools/archive/refs/tags/v1.45.0.tar.gz	1ae29b1b875d95cc626dae323b45a2ace759969862d96094b2fa6d13bffe20d2
+unzip	unzip	6.0-10	BSD	archive	unzip-unzip60.tar.gz	https://downloads.sourceforge.net/project/infozip/UnZip%206.x%20%28latest%29/UnZip%206.0/unzip60.tar.gz	036d96991646d0449ed0aa952e4fbe21b476ce994abc276e49d30e686708bd37
+util-linux	libsmartcols,util-linux	2.42.4	GPL-3.0-or-later, GPL-2.0-or-later, LGPL-2.1-or-later, BSD 3-Clause, BSD, ISC	archive	util-linux-util-linux-2.42.4.tar.xz	https://www.kernel.org/pub/linux/utils/util-linux/v2.42/util-linux-2.42.4.tar.xz	fbd62a100ab7bb8746ba0661255c3c48185b1e9021507c624da01fbc696330ec
+xxhash	xxhash	0.8.4	BSD, GPL-2.0	archive	xxhash-v0.8.4.tar.gz	https://github.com/Cyan4973/xxHash/archive/refs/tags/v0.8.4.tar.gz	5738270935e7c3d38a79b3adf7c9692566ce7895a25f67de43ad52ab504acd32
+zlib	zlib	1.4	ZLIB	archive	zlib-zlib-1.4.tar.xz	https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.xz	4f11c512053d7bab8d9e9b89bde3575add3e4c50a383b42ef6cb837035fc5a7c
+zstd	zstd	1.5.7-1	GPL-2.0	archive	zstd-v1.5.7.tar.gz	https://github.com/facebook/zstd/archive/refs/tags/v1.5.7.tar.gz	37d7284556b20954e56e1ca85b80226768902e2edabd3b649e9e72c0c9012ee3

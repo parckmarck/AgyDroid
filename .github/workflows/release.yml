@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Verify pinned assets, signed/ephemeral build, and GPL source archive without publishing a Release"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Verify Locked Assets, Sign APK & Archive GPL Sources
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify non-bundling of proprietary agy binary
+        run: |
+          set -eu
+          if [ -f "app/src/main/assets/agy" ] || [ -f "app/src/main/assets/bin/agy" ]; then
+            echo "FATAL: Proprietary agy binary detected in assets. Aborting release." >&2
+            exit 1
+          fi
+
+      - name: Stage and SHA-256 verify locked Termux bootstrap & CA bundle
+        env:
+          REQUIRE_NATIVE_SO: "true"
+        run: ./scripts/stage-runtime-assets.sh
+
+      - name: Archive corresponding upstream GPL/LGPL/Apache-2.0 source packages
+        run: ./scripts/archive-gpl-sources.sh "$GITHUB_WORKSPACE/release-artifacts/gpl-sources"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+          validate-wrappers: false
+
+      - name: Prepare release signing keystore
+        id: signing
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          IS_TAG_PUSH: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -eu
+          KEYSTORE_PATH="$RUNNER_TEMP/release-signing.jks"
+          if [ -n "$RELEASE_KEYSTORE_BASE64" ]; then
+            if [ -z "$RELEASE_STORE_PASSWORD" ] || [ -z "$RELEASE_KEY_ALIAS" ] || [ -z "$RELEASE_KEY_PASSWORD" ]; then
+              echo "ERROR: RELEASE_STORE_PASSWORD, RELEASE_KEY_ALIAS, and RELEASE_KEY_PASSWORD must all be set." >&2
+              exit 1
+            fi
+            printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+            echo "keystore_path=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
+            echo "mode=prod" >> "$GITHUB_OUTPUT"
+          elif [ "$IS_TAG_PUSH" != "true" ] && [ "$DRY_RUN" = "true" ]; then
+            echo "Notice: Generating ephemeral keystore for workflow_dispatch dry_run..."
+            keytool -genkeypair \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype PKCS12 \
+              -alias dryrun \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 30 \
+              -storepass dryrun-password \
+              -keypass dryrun-password \
+              -dname "CN=AgyDroid DryRun, O=Evanescia, C=US"
+            echo "keystore_path=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
+            echo "mode=dryrun" >> "$GITHUB_OUTPUT"
+          else
+            echo "ERROR: Production signing secrets (RELEASE_KEYSTORE_BASE64 / passwords / alias) are required for tag releases." >&2
+            exit 1
+          fi
+
+      - name: Run mandatory unit tests, Lint, Debug & signed Release build gates
+        env:
+          SIGNING_STORE_FILE: ${{ steps.signing.outputs.keystore_path }}
+          SIGNING_STORE_PASSWORD: ${{ steps.signing.outputs.mode == 'prod' && secrets.RELEASE_STORE_PASSWORD || 'dryrun-password' }}
+          SIGNING_KEY_ALIAS: ${{ steps.signing.outputs.mode == 'prod' && secrets.RELEASE_KEY_ALIAS || 'dryrun' }}
+          SIGNING_KEY_PASSWORD: ${{ steps.signing.outputs.mode == 'prod' && secrets.RELEASE_KEY_PASSWORD || 'dryrun-password' }}
+        run: |
+          ./gradlew \
+            testDebugUnitTest \
+            lintRelease \
+            assembleDebug \
+            assembleRelease
+
+      - name: Assemble release bundle and SHA256SUMS
+        run: |
+          set -eu
+          VERSION_LABEL="${GITHUB_REF_NAME:-dry-run}"
+          DIST_DIR="$GITHUB_WORKSPACE/dist"
+          mkdir -p "$DIST_DIR"
+
+          cp -f app/build/outputs/apk/release/app-release.apk \
+            "$DIST_DIR/AgyDroid-${VERSION_LABEL}-arm64-v8a-release.apk"
+          cp -f app/build/outputs/apk/debug/app-debug.apk \
+            "$DIST_DIR/AgyDroid-${VERSION_LABEL}-arm64-v8a-debug.apk"
+          cp -f docs/THIRD_PARTY_NOTICES.md "$DIST_DIR/THIRD_PARTY_NOTICES.md"
+          cp -f LICENSE "$DIST_DIR/LICENSE"
+          cp -f release-artifacts/gpl-sources/GPL_SOURCE_MANIFEST.md "$DIST_DIR/GPL_SOURCE_MANIFEST.md"
+          cp -f release-artifacts/gpl-sources/BOOTSTRAP_PACKAGES_INVENTORY.md "$DIST_DIR/BOOTSTRAP_PACKAGES_INVENTORY.md"
+          cp -f release-artifacts/agydroid-corresponding-gpl-sources.tar.gz \
+            "$DIST_DIR/agydroid-${VERSION_LABEL}-corresponding-gpl-sources.tar.gz"
+
+          (
+            cd "$DIST_DIR"
+            sha256sum ./*.apk ./*.tar.gz THIRD_PARTY_NOTICES.md GPL_SOURCE_MANIFEST.md BOOTSTRAP_PACKAGES_INVENTORY.md > SHA256SUMS.txt
+          )
+          cat "$DIST_DIR/SHA256SUMS.txt"
+
+      - name: Upload release distribution artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: agydroid-release-bundle
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: dist/GPL_SOURCE_MANIFEST.md
+          generate_release_notes: true
+          files: |
+            dist/*.apk
+            dist/*.tar.gz
+            dist/THIRD_PARTY_NOTICES.md
+            dist/GPL_SOURCE_MANIFEST.md
+            dist/BOOTSTRAP_PACKAGES_INVENTORY.md
+            dist/SHA256SUMS.txt
+
+      - name: Clean up signing keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release-signing.jks"

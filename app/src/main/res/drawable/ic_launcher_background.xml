@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Deep Phantasmagoria Night-Plum Base -->
+    <path
+        android:fillColor="#120B1B"
+        android:pathData="M0,0h108v108h-108z" />
+    <!-- Subtle Diagonal Twilight Ribbon -->
+    <path
+        android:fillColor="#1E122D"
+        android:pathData="M0,74L74,0H108V34L34,108H0Z" />
+    <!-- Ambient Crimson-Sakura Halo -->
+    <path
+        android:fillColor="#26FF5E97"
+        android:pathData="M54,18C73.88,18 90,34.12 90,54C90,73.88 73.88,90 54,90C34.12,90 18,73.88 18,54C18,34.12 34.12,18 54,18Z" />
+    <!-- Illusory Moon Outer Gold Ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#59F5C76B"
+        android:strokeWidth="1.2"
+        android:pathData="M54,22C71.67,22 86,36.33 86,54C86,71.67 71.67,86 54,86C36.33,86 22,71.67 22,54C22,36.33 36.33,22 54,22Z" />
+    <!-- Ambient Violet Crescent Inner Ring -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#4DB983FF"
+        android:strokeWidth="0.9"
+        android:pathData="M54,27C68.91,27 81,39.09 81,54C81,68.91 68.91,81 54,81C39.09,81 27,68.91 27,54C27,39.09 39.09,27 54,27Z" />
+</vector>

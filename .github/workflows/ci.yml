@@ -1,0 +1,110 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-build:
+    name: Unit Tests, Lint, Debug & Release (R8) Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify shell syntax and non-bundling compliance
+        run: |
+          set -eu
+          sh -n gradlew scripts/stage-runtime-assets.sh scripts/archive-gpl-sources.sh
+          sh -n app/src/main/assets/shims/proot-launch app/src/main/assets/shims/xdg-open app/src/main/assets/shims/termux-open-url app/src/main/assets/shims/termux-open app/src/main/assets/shims/agy
+          if [ -f "app/src/main/assets/agy" ] || [ -f "app/src/main/assets/bin/agy" ]; then
+            echo "ERROR: Closed-source agy binary must NEVER be committed or bundled in APK assets!" >&2
+            exit 1
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Stage and SHA-256 verify locked runtime bootstrap & native libraries
+        env:
+          REQUIRE_NATIVE_SO: "true"
+        run: ./scripts/stage-runtime-assets.sh
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+          validate-wrappers: false
+
+      - name: Run all module JVM unit tests
+        run: ./gradlew testDebugUnitTest
+
+      - name: Generate ephemeral keystore for CI Release R8 packaging verification
+        run: |
+          keytool -genkeypair \
+            -v \
+            -keystore "$RUNNER_TEMP/ci-release-check.jks" \
+            -storetype PKCS12 \
+            -alias agydroid-ci \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 365 \
+            -storepass agydroid-ci-pass \
+            -keypass agydroid-ci-pass \
+            -dname "CN=AgyDroid CI, OU=Testing, O=Evanescia, L=Local, ST=Local, C=US"
+
+      - name: Run Lint, assembleDebug, and R8-shrunk assembleRelease
+        env:
+          SIGNING_STORE_FILE: ${{ runner.temp }}/ci-release-check.jks
+          SIGNING_STORE_PASSWORD: agydroid-ci-pass
+          SIGNING_KEY_ALIAS: agydroid-ci
+          SIGNING_KEY_PASSWORD: agydroid-ci-pass
+        run: ./gradlew lintRelease assembleDebug assembleRelease
+
+      - name: Verify APK outputs and R8 serializer retention
+        run: |
+          set -eu
+          ls -lh app/build/outputs/apk/debug/*.apk
+          ls -lh app/build/outputs/apk/release/*.apk
+          MAPPING_FILE="app/build/outputs/mapping/release/mapping.txt"
+          test -f "$MAPPING_FILE"
+          grep -q "io.evanescia.agydroid.core.acp.protocol" "$MAPPING_FILE"
+
+      - name: Upload Debug & Release R8 verification artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: agydroid-ci-apks
+          path: |
+            app/build/outputs/apk/debug/*.apk
+            app/build/outputs/apk/release/*.apk
+            app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload test and lint reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: agydroid-ci-diagnostics
+          path: |
+            **/build/reports/tests/**
+            **/build/reports/lint-results-*.html
+            **/build/reports/lint-results-*.xml
+          if-no-files-found: ignore
+          retention-days: 7

@@ -1,0 +1,10 @@
+* text=auto eol=lf
+*.bat text eol=crlf
+gradlew text eol=lf
+app/src/main/assets/shims/* text eol=lf
+scripts/*.sh text eol=lf
+*.zip binary
+*.so binary
+*.jar binary
+*.png binary
+*.webp binary

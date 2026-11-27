@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Enforce HTTPS for all external traffic (e.g. official agy binary updates) -->
+    <base-config cleartextTrafficPermitted="false" />
+
+    <!-- Permit loopback HTTP exclusively for local OAuthBridgeServer and V2 LocalMcpServer -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>
