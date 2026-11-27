@@ -15,6 +15,7 @@ local.properties
 .DS_Store
 Thumbs.db
 /.planning/
+/implementation_plan.md
 __pycache__/
 *.pyc
 
