@@ -708,10 +708,13 @@ class RuntimeEnvManager(
 
                     val deadline = System.currentTimeMillis() + timeoutMs
                     while (System.currentTimeMillis() < deadline && !confirmedRef.get() && errMsgRef.get() == null) {
-                        if (!group.isAlive()) break
+                        if (!group.isAlive() && !readerThread.isAlive) break
                         kotlinx.coroutines.delay(50L)
                     }
-                    readerThread.join(300L)
+                    val remainingMs = (deadline - System.currentTimeMillis()).coerceAtLeast(0L)
+                    if (remainingMs > 0L && readerThread.isAlive && !confirmedRef.get() && errMsgRef.get() == null) {
+                        readerThread.join(remainingMs)
+                    }
                     errMsgRef.get()?.let { rpcErr ->
                         throw IOException("CLI logout 返回错误: $rpcErr")
                     }

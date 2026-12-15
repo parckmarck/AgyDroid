@@ -197,6 +197,51 @@ def fetch_git_tag_deterministic(url: str, dest_file: str, prefix_hint: str) -> N
         shutil.rmtree(work_dir, ignore_errors=True)
 
 
+def candidate_urls(primary_url: str) -> list[str]:
+    """Returns ordered SHA-256-verified mirror candidates for a pinned archive/patch URL."""
+    urls = [primary_url]
+    prefix_fallbacks = (
+        ("https://mirrors.kernel.org/gnu/", ("https://ftpmirror.gnu.org/", "https://ftp.gnu.org/gnu/")),
+        ("https://deb.debian.org/debian/", ("https://mirrors.kernel.org/debian/",)),
+        (
+            "https://mirrors.dotsrc.org/gcrypt/",
+            ("https://www.mirrorservice.org/sites/ftp.gnupg.org/gcrypt/", "https://www.gnupg.org/ftp/gcrypt/"),
+        ),
+        (
+            "https://mirror.csclub.uwaterloo.ca/nongnu/",
+            ("https://download-mirror.savannah.gnu.org/releases/", "https://nongnu.askapache.com/"),
+        ),
+        (
+            "https://downloads.sourceforge.net/project/",
+            ("https://master.dl.sourceforge.net/project/", "https://cfhcable.dl.sourceforge.net/project/"),
+        ),
+        (
+            "https://ftp.osuosl.org/pub/blfs/conglomeration/libtirpc/",
+            ("https://master.dl.sourceforge.net/project/libtirpc/libtirpc/1.3.8/",),
+        ),
+    )
+    exact_fallbacks = {
+        "https://deb.debian.org/debian/pool/main/d/dialog/dialog_1.3-20260721.orig.tar.gz": (
+            "https://fossies.org/linux/misc/dialog-1.3-20260721.tgz",
+        ),
+        "https://fossies.org/linux/misc/file-5.48.tar.gz": (
+            "https://astron.com/pub/file/file-5.48.tar.gz",
+        ),
+        "https://libbsd.freedesktop.org/releases/libmd-1.3.0.tar.xz": (
+            "https://archive.hadrons.org/software/libmd/libmd-1.3.0.tar.xz",
+        ),
+    }
+    for prefix, mirrors in prefix_fallbacks:
+        if primary_url.startswith(prefix):
+            suffix = primary_url[len(prefix):]
+            for mirror in mirrors:
+                urls.append(mirror + suffix)
+    for mirror in exact_fallbacks.get(primary_url, ()):
+        if mirror not in urls:
+            urls.append(mirror)
+    return urls
+
+
 def fetch_and_verify_one(row: dict[str, str], dest_dir: str, cache_dir: str | None) -> tuple[str, str]:
     kind = row["kind"]
     if kind not in ("archive", "patch", "git-tag"):
@@ -223,38 +268,86 @@ def fetch_and_verify_one(row: dict[str, str], dest_dir: str, cache_dir: str | No
         }
         prefix_hint = prefix_map.get(row["recipe"], filename[:-7] if filename.endswith(".tar.gz") else row["recipe"])
         fetch_git_tag_deterministic(url, part_path, prefix_hint)
+        actual_sha = sha256_file(part_path)
+        if actual_sha != expected_sha:
+            if os.path.exists(part_path):
+                os.remove(part_path)
+            raise RuntimeError(
+                f"SHA-256 mismatch for {row['recipe']} ({filename}) from {url}: expected {expected_sha}, got {actual_sha}"
+            )
     elif url.startswith("file://"):
         src_local = url[7:]
         if not os.path.isfile(src_local):
             raise RuntimeError(f"Missing local file source: {url}")
         shutil.copy2(src_local, part_path)
+        actual_sha = sha256_file(part_path)
+        if actual_sha != expected_sha:
+            if os.path.exists(part_path):
+                os.remove(part_path)
+            raise RuntimeError(
+                f"SHA-256 mismatch for {row['recipe']} ({filename}) from {url}: expected {expected_sha}, got {actual_sha}"
+            )
     else:
-        subprocess.run(
-            [
-                "curl",
-                "-fsSL",
-                "--retry",
-                "4",
-                "--retry-delay",
-                "2",
-                "--connect-timeout",
-                "30",
-                "--max-time",
-                "300",
-                "-o",
-                part_path,
-                url,
-            ],
-            check=True,
-        )
+        candidates = candidate_urls(url)
+        errors: list[str] = []
+        actual_sha = ""
+        for idx, candidate in enumerate(candidates):
+            if os.path.exists(part_path):
+                os.remove(part_path)
+            proc = subprocess.run(
+                [
+                    "curl",
+                    "-fsSL",
+                    "--retry",
+                    "3",
+                    "--retry-delay",
+                    "2",
+                    "--retry-connrefused",
+                    "--connect-timeout",
+                    "20",
+                    "--max-time",
+                    "180",
+                    "-o",
+                    part_path,
+                    candidate,
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            if proc.returncode != 0:
+                stderr_lines = [line.strip() for line in (proc.stderr or "").splitlines() if line.strip()]
+                reason = stderr_lines[-1] if stderr_lines else f"curl exit {proc.returncode}"
+                errors.append(f"{candidate}: {reason}")
+                if idx + 1 < len(candidates):
+                    print(
+                        f"[WARN] {row['recipe']} ({filename}) download failed from {candidate} ({reason}); trying mirror...",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                continue
 
-    actual_sha = sha256_file(part_path)
-    if actual_sha != expected_sha:
-        if os.path.exists(part_path):
+            actual_sha = sha256_file(part_path)
+            if actual_sha == expected_sha:
+                break
+
             os.remove(part_path)
-        raise RuntimeError(
-            f"SHA-256 mismatch for {row['recipe']} ({filename}) from {url}: expected {expected_sha}, got {actual_sha}"
-        )
+            reason = f"SHA-256 mismatch (expected {expected_sha}, got {actual_sha})"
+            errors.append(f"{candidate}: {reason}")
+            if idx + 1 < len(candidates):
+                print(
+                    f"[WARN] {row['recipe']} ({filename}) {reason} from {candidate}; trying mirror...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            actual_sha = ""
+
+        if actual_sha != expected_sha:
+            if os.path.exists(part_path):
+                os.remove(part_path)
+            raise RuntimeError(
+                f"Failed to download verified {row['recipe']} ({filename}): " + " | ".join(errors)
+            )
 
     os.replace(part_path, dest_path)
     if cache_dir and os.path.isdir(cache_dir):
@@ -308,7 +401,10 @@ def main() -> int:
     dpkg_pkgs = parse_dpkg_status_from_zip(bootstrap_zip)
     dpkg_count = len(dpkg_pkgs)
     verify_dpkg_coverage(dpkg_pkgs, rows)
-    print(f"[OK] Verified 100% bootstrap dpkg coverage ({dpkg_count} binary packages across {len({r['recipe'] for r in rows})} recipes)")
+    print(
+        f"[OK] Verified 100% bootstrap dpkg coverage ({dpkg_count} binary packages across {len({r['recipe'] for r in rows})} recipes)",
+        flush=True,
+    )
 
     verify_termux_packages_tarball(tp_tar, rows)
 
@@ -318,11 +414,17 @@ def main() -> int:
     downloadable = [r for r in rows if r["kind"] in ("archive", "patch", "git-tag")]
     verified_pairs: list[tuple[str, str]] = []
     workers = min(8, max(1, len(downloadable)))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+    try:
         futs = {pool.submit(fetch_and_verify_one, r, upstream_dir, cache_dir): r for r in downloadable}
         for fut in concurrent.futures.as_completed(futs):
             fname, digest = fut.result()
             verified_pairs.append((fname, digest))
+    except Exception:
+        pool.shutdown(wait=False, cancel_futures=True)
+        raise
+    else:
+        pool.shutdown(wait=True)
 
     verified_pairs.sort(key=lambda x: x[0])
     sums_path = os.path.join(upstream_dir, "BOOTSTRAP_UPSTREAM_SHA256SUMS.txt")
@@ -332,7 +434,7 @@ def main() -> int:
 
     inventory_md = os.path.join(out_dir, "BOOTSTRAP_PACKAGES_INVENTORY.md")
     write_inventory_markdown(inventory_md, rows, dpkg_count)
-    print(f"[OK] Archived and SHA-256 verified {len(verified_pairs)} bootstrap upstream source tarballs & patches")
+    print(f"[OK] Archived and SHA-256 verified {len(verified_pairs)} bootstrap upstream source tarballs & patches", flush=True)
     return 0
 
 
