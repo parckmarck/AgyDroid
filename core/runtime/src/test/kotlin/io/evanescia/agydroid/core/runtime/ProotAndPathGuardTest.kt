@@ -16,6 +16,25 @@ import java.util.zip.ZipOutputStream
 
 class ProotAndPathGuardTest {
     @Test
+    fun `diagnostics display only the proot version and plain text network status`() {
+        val banner = """|__|  |__|__\_____/\_____/\____| 5.1.107.102"""
+        assertEquals("5.1.107.102", RuntimeEnvManager.parseProotVersion(banner))
+        assertEquals("5.3.0", RuntimeEnvManager.parseProotVersion("PRoot version 5.3.0"))
+        assertEquals(null, RuntimeEnvManager.parseProotVersion("PRoot unavailable"))
+        val text = NetworkProbe.FourChannelReport(systemVpnActive = true).toPlainTextSummary()
+        assertTrue(text.contains("已开启"))
+        for (channel in "ABCD") assertTrue(text.contains("链路 $channel"))
+        for (marker in listOf("###", "**", "`")) assertFalse(text.contains(marker))
+    }
+
+    @Test
+    fun `bounded short command output drains the stream without retaining the whole log`() {
+        val source = ByteArrayInputStream(ByteArray(100_000) { 'a'.code.toByte() })
+        assertEquals(65_536, RuntimeEnvManager.readBoundedCommandOutput(source).length)
+        assertEquals(0, source.available())
+    }
+
+    @Test
     fun `proot command omits root flag, wraps with proot-launch, and enforces loopback NO_PROXY`() {
         val tempRoot = Files.createTempDirectory("agydroid-runtime-test").toFile()
         try {
@@ -112,11 +131,11 @@ class ProotAndPathGuardTest {
 
             // 1. Pre-populate user workspace & agy binary that MUST survive runtime reset
             val userProjectFile = File(paths.defaultWorkspaceDir, "main.py").apply {
-                parentFile.mkdirs()
+                checkNotNull(parentFile).mkdirs()
                 writeText("print('user-code')")
             }
             val agyBin = paths.agyBinary.apply {
-                parentFile.mkdirs()
+                checkNotNull(parentFile).mkdirs()
                 writeText("#!/system/bin/sh\necho 1.5.17")
             }
 
@@ -154,6 +173,13 @@ class ProotAndPathGuardTest {
             assertTrue(Files.isSymbolicLink(paths.usrDir.toPath().resolve("bin/sh")))
             assertEquals("CERT", paths.usrCertPemFile.readText())
             assertTrue("User project file must not be deleted by stale staging cleanup", userProjectFile.isFile)
+
+            assertTrue(paths.usrDir.renameTo(paths.usrOldDir))
+            val failed = runCatching {
+                installer.installIfNeeded("v2", { error("asset missing") })
+            }
+            assertTrue(failed.isFailure)
+            assertTrue(installer.isInstalled("v1"))
 
             // Corrupt a file inside usr, then reset and verify usr is rebuilt while home & agy survive
             File(paths.usrDir, "corrupted.marker").writeText("broken")

@@ -28,8 +28,11 @@ jobs:
       - name: Verify shell syntax and non-bundling compliance
         run: |
           set -eu
-          sh -n gradlew scripts/stage-runtime-assets.sh scripts/archive-gpl-sources.sh
-          sh -n app/src/main/assets/shims/proot-launch app/src/main/assets/shims/xdg-open app/src/main/assets/shims/termux-open-url app/src/main/assets/shims/termux-open app/src/main/assets/shims/agy
+          for script in gradlew scripts/*.sh app/src/main/assets/shims/*; do sh -n "$script"; done
+          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" python3 -m py_compile scripts/*.py
+          set -o pipefail
+          git ls-files -z | python3 scripts/verify-apk-release-gates.py --check-tracked-files
+          python3 -B -m unittest discover -s scripts -p 'test_release_gates.py'
           if [ -f "app/src/main/assets/agy" ] || [ -f "app/src/main/assets/bin/agy" ]; then
             echo "ERROR: Closed-source agy binary must NEVER be committed or bundled in APK assets!" >&2
             exit 1
@@ -56,7 +59,11 @@ jobs:
         run: ./gradlew testDebugUnitTest
 
       - name: Generate ephemeral keystore for CI Release R8 packaging verification
+        id: signing
         run: |
+          TEMP_PASSWORD=$(openssl rand -hex 32)
+          echo "::add-mask::$TEMP_PASSWORD"
+          export TEMP_PASSWORD
           keytool -genkeypair \
             -v \
             -keystore "$RUNNER_TEMP/ci-release-check.jks" \
@@ -65,26 +72,22 @@ jobs:
             -keyalg RSA \
             -keysize 2048 \
             -validity 365 \
-            -storepass agydroid-ci-pass \
-            -keypass agydroid-ci-pass \
-            -dname "CN=AgyDroid CI, OU=Testing, O=Evanescia, L=Local, ST=Local, C=US"
+            -storepass:env TEMP_PASSWORD \
+            -keypass:env TEMP_PASSWORD \
+            -dname "CN=AgyDroid CI, OU=Testing, O=AgyDroid, L=Local, ST=Local, C=US"
+          echo "temporary_password=$TEMP_PASSWORD" >> "$GITHUB_OUTPUT"
 
       - name: Run Lint, assembleDebug, and R8-shrunk assembleRelease
         env:
           SIGNING_STORE_FILE: ${{ runner.temp }}/ci-release-check.jks
-          SIGNING_STORE_PASSWORD: agydroid-ci-pass
+          SIGNING_STORE_PASSWORD: ${{ steps.signing.outputs.temporary_password }}
           SIGNING_KEY_ALIAS: agydroid-ci
-          SIGNING_KEY_PASSWORD: agydroid-ci-pass
-        run: ./gradlew lintRelease assembleDebug assembleRelease
+          SIGNING_KEY_PASSWORD: ${{ steps.signing.outputs.temporary_password }}
+        run: ./gradlew lintRelease assembleDebug assembleRelease :app:compileDebugAndroidTestKotlin
 
-      - name: Verify APK outputs and R8 serializer retention
+      - name: Verify APK inventory, serializers and R8 entry points
         run: |
-          set -eu
-          ls -lh app/build/outputs/apk/debug/*.apk
-          ls -lh app/build/outputs/apk/release/*.apk
-          MAPPING_FILE="app/build/outputs/mapping/release/mapping.txt"
-          test -f "$MAPPING_FILE"
-          grep -q "io.evanescia.agydroid.core.acp.protocol" "$MAPPING_FILE"
+          python3 scripts/verify-apk-release-gates.py --expected-version-name 1.0.0 app/build/outputs/mapping/release/mapping.txt app/build/outputs/apk/{debug,release}/*.apk
 
       - name: Upload Debug & Release R8 verification artifacts
         uses: actions/upload-artifact@v4

@@ -31,6 +31,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -94,7 +95,7 @@ fun OnboardingScreen(
     var isBinaryInstalled by remember { mutableStateOf(binaryManager.isInstalled()) }
     var canRollbackBinary by remember { mutableStateOf(binaryManager.canRollback()) }
     var activeBinaryMeta by remember { mutableStateOf(binaryManager.activeMetadata()) }
-    var agreeOfficialDownload by remember { mutableStateOf(true) }
+    var agreeOfficialDownload by remember { mutableStateOf(false) }
     var binaryBusy by remember { mutableStateOf(false) }
     var downloadProgressFraction by remember { mutableStateOf<Float?>(null) }
     var downloadProgressLabel by remember { mutableStateOf<String?>(null) }
@@ -165,6 +166,10 @@ fun OnboardingScreen(
         }
     }
 
+    DisposableEffect(binaryManager) {
+        onDispose { pendingCustomCandidate?.let(binaryManager::discardCustomCandidate) }
+    }
+
     val importDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
@@ -185,7 +190,7 @@ fun OnboardingScreen(
                 customRiskAccepted = false
                 pendingCustomCandidate = candidate
             }.onFailure { err ->
-                binaryMessage = "解析导入文件失败：${err.message ?: err::class.simpleName}"
+                binaryMessage = SensitiveLogSanitizer.redact(err.message ?: "解析导入文件失败")
             }
             binaryBusy = false
         }
@@ -200,9 +205,9 @@ fun OnboardingScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             EvanesciaCrestBanner(
-                title = "欢迎使用 AgyDroid 绯英终端",
-                subtitle = "独立运行于 Android ARM64 的 Antigravity CLI 客户端。请按顺序完成运行时解压、网络自检、agy 二进制准备与账号认证。\n安全边界声明：内置 proot 仅作路径虚拟化重映射，不是安全隔离沙盒；APK 不内置闭源 agy 二进制。",
-                badgeText = "EVANESCIA  |  PHANTASMAGORIA ONBOARDING",
+                title = "欢迎使用 AgyDroid",
+                subtitle = "安装运行环境、检查网络并登录账号。APK 不含闭源 agy，需自行下载或导入。proot 仅映射路径，不是安全沙盒。",
+                badgeText = "AGYDROID  |  首次引导",
             )
 
             // ==================== Step 1: Bootstrap ====================
@@ -260,9 +265,9 @@ fun OnboardingScreen(
                                 bootstrapBusy = true
                                 scope.launch {
                                     bootstrapMessage = runCatching {
-                                        val diag = runtimeEnvManager.runPhase1Diagnostics(runNetworkAptTest = false)
+                                        val diag = runtimeEnvManager.runRuntimeDiagnostics()
                                         refreshBinaryAndAuthSnapshots()
-                                        diag.toMarkdownEvidence()
+                                        diag.summary()
                                     }.getOrElse { err ->
                                         "底座自检失败：${err.message ?: err::class.simpleName}"
                                     }
@@ -363,7 +368,7 @@ fun OnboardingScreen(
                     }
                     probeReport?.let { report ->
                         Text(
-                            text = report.toMarkdownSummary(),
+                            text = report.toPlainTextSummary(),
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
@@ -986,7 +991,11 @@ private fun resolveDocumentDisplayName(context: Context, uri: Uri): String {
 
 private fun copyToClipboard(context: Context, label: String, text: String) {
     val cm = context.getSystemService(ClipboardManager::class.java) ?: return
-    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+    cm.setPrimaryClip(ClipData.newPlainText(label, text).apply {
+        description.extras = android.os.PersistableBundle().apply {
+            putBoolean("android.content.extra.IS_SENSITIVE", true)
+        }
+    })
 }
 
 private fun readFromClipboard(context: Context): String? {

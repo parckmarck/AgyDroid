@@ -425,8 +425,8 @@ fun EvanesciaScreenBackdrop(
 fun EvanesciaCrestBanner(
     title: String,
     subtitle: String,
-    badgeText: String = "EVANESCIA | 幻月裁定终端",
     modifier: Modifier = Modifier,
+    badgeText: String = "AGYDROID",
 ) {
     FeiyingCard(
         accentColor = EvanesciaPalette.ArbiterGold,

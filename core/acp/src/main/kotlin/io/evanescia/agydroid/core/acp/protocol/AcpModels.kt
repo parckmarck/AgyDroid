@@ -80,7 +80,7 @@ data class ClientCapabilities(
 @Serializable
 data class ClientInfo(
     val name: String = "AgyDroid",
-    val version: String = "0.1.0",
+    val version: String = "1.0.0",
 )
 
 @Serializable

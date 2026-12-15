@@ -5,22 +5,36 @@ import android.net.ConnectivityManager
 import android.os.Build
 import android.system.Os
 import android.system.OsConstants
+import io.evanescia.agydroid.core.acp.client.SessionRepository
 import io.evanescia.agydroid.core.acp.protocol.AcpJson
+import io.evanescia.agydroid.core.acp.protocol.McpHttpHeader
+import io.evanescia.agydroid.core.acp.protocol.McpHttpServerEndpoint
+import io.evanescia.agydroid.core.device.DeviceControlRouter
+import io.evanescia.agydroid.core.device.service.EmergencyStopOverlay
+import io.evanescia.agydroid.core.mcp.DeviceToolRegistry
+import io.evanescia.agydroid.core.mcp.HostSecurityGuard
+import io.evanescia.agydroid.core.mcp.LocalMcpServer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import java.io.File
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Paths
 import java.nio.file.attribute.PosixFilePermissions
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
 
 /**
- * Coordinates Phase 1 host environment preparation (`BootstrapInstaller`, isolated `loader-lib`
+ * Coordinates host environment preparation (`BootstrapInstaller`, isolated `loader-lib`
  * symlinks `libtalloc.so.2` & `libandroid-shmem.so`, `resolv.conf` generation, `shims/` deployment)
  * and executes live `proot` & ELF page-alignment diagnostics.
  */
@@ -34,8 +48,6 @@ class RuntimeEnvManager(
     val commandBuilder: ProotCommandBuilder = ProotCommandBuilder(paths),
     val secretStore: RuntimeSecretStore = AndroidEncryptedSecretStore(context),
     val networkProbe: NetworkProbe = NetworkProbe(),
-    persistentSessionController: AgyAuthManager.PersistentAcpSessionController =
-        AgyAuthManager.PersistentAcpSessionController {},
 ) {
     val binaryManager: AgyBinaryManager = AgyBinaryManager(
         paths = paths,
@@ -44,10 +56,28 @@ class RuntimeEnvManager(
     )
 
     @Volatile
-    var terminalSessionCleanupHook: (() -> Unit)? = null
+    var terminalSessionCleanupHook: (suspend () -> Unit)? = null
 
-    @Volatile
-    private var authManagerRef: AgyAuthManager? = null
+    val hostSecurityGuard: HostSecurityGuard = HostSecurityGuard(
+        userBlockedPackages = secretStore.v2UserBlockedPackages,
+    ).apply {
+        setAuthorizationMode(parseSavedV2Mode(secretStore.v2DeviceControlMode))
+    }
+
+    val deviceControlRouter: DeviceControlRouter = DeviceControlRouter(context)
+    val emergencyStopTelemetry = EmergencyStopTelemetry()
+    private val stopScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var localStopMs: Long? = null
+    val emergencyStopOverlay = EmergencyStopOverlay {
+        stopScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            executeThreeTierEmergencyStop(triggerSource = StopTriggerSource.OVERLAY_BALL)
+        }
+    }
+
+    val localMcpServer: LocalMcpServer = LocalMcpServer(
+        securityGuard = hostSecurityGuard,
+        deviceRouter = deviceControlRouter,
+    )
 
     val acpSessionController: AcpSessionController = AcpSessionController(
         paths = paths,
@@ -62,8 +92,28 @@ class RuntimeEnvManager(
         },
         mountSdcardProvider = { StorageWorkspaceHelper.resolveEffectiveMountSdcard(context, secretStore) },
         workspaceDirProvider = { StorageWorkspaceHelper.resolveEffectiveWorkspaceHostDir(context, paths, secretStore) },
+        mcpEndpointsProvider = {
+            resolveActiveMcpEndpoints()
+        },
+        onSessionStoppedHook = {
+            hostSecurityGuard.endPromptTurn()
+            localMcpServer.invalidateAllSessions()
+            refreshEmergencyOverlay()
+        },
         sessionEnvResolver = {
-            authManagerRef?.resolveEffectiveSessionEnv() ?: AgyAuthManager.EffectiveModelSessionEnv()
+            authManager.resolveEffectiveSessionEnv()
+        },
+        onTurnLeaseAcquireHook = {
+            val turnId = hostSecurityGuard.beginPromptTurn()
+            localMcpServer.onTurnBoundary()
+            refreshEmergencyOverlay()
+            turnId
+        },
+        onTurnLeaseReleaseHook = { expectedTurnId ->
+            if (hostSecurityGuard.endPromptTurn(expectedTurnId)) {
+                localMcpServer.onTurnBoundary()
+                refreshEmergencyOverlay()
+            }
         },
     )
 
@@ -92,14 +142,120 @@ class RuntimeEnvManager(
             )
         },
         persistentSessionController = {
-            acpSessionController.stopActivePersistentSession()
-            runCatching { terminalSessionCleanupHook?.invoke() }
-            persistentSessionController.stopActivePersistentSession()
+            hostSecurityGuard.setAuthorizationMode(HostSecurityGuard.AuthorizationMode.DISABLED)
+            secretStore.v2DeviceControlMode = null
+            refreshEmergencyOverlay()
+            try {
+                localMcpServer.stop()
+            } finally {
+                try {
+                    acpSessionController.stopActivePersistentSession()
+                } finally {
+                    terminalSessionCleanupHook?.invoke()
+                }
+            }
         },
     )
 
     init {
-        authManagerRef = authManager
+        refreshEmergencyOverlay()
+    }
+
+    fun setEmergencyOverlayEnabled(enabled: Boolean) {
+        secretStore.v2EmergencyOverlayEnabled = enabled
+        refreshEmergencyOverlay()
+    }
+
+    @Synchronized fun refreshEmergencyOverlay() {
+        if (hostSecurityGuard.isDeviceControlAuthorized &&
+            secretStore.v2EmergencyOverlayEnabled && EmergencyStopOverlay.canDrawOverlays(context)) {
+            val state = when {
+                hostSecurityGuard.isHalted -> EmergencyStopOverlay.State.HALTED
+                hostSecurityGuard.isPromptTurnActive -> EmergencyStopOverlay.State.ACTIVE_TURN
+                else -> EmergencyStopOverlay.State.IDLE
+            }
+            emergencyStopOverlay.show(context, state, localStopMs)
+        } else emergencyStopOverlay.hide()
+    }
+
+    fun resetEmergencyHalt() {
+        hostSecurityGuard.resetEmergencyHalt()
+        localStopMs = null
+        refreshEmergencyOverlay()
+    }
+
+    suspend fun resolveActiveMcpEndpoints(): List<McpHttpServerEndpoint> {
+        if (!hostSecurityGuard.isDeviceControlAuthorized || hostSecurityGuard.isHalted) {
+            return emptyList()
+        }
+        val endpoint = localMcpServer.ensureStarted()
+        return listOf(
+            McpHttpServerEndpoint(
+                name = V2_MCP_SERVER_NAME,
+                type = "http",
+                url = endpoint.url,
+                headers = listOf(McpHttpHeader("Authorization", endpoint.authorizationHeader)),
+            ),
+        )
+    }
+
+    suspend fun configureV2DeviceControlMode(
+        mode: HostSecurityGuard.AuthorizationMode,
+    ): LocalMcpServer.RunningMcpEndpoint? {
+        secretStore.v2DeviceControlMode = if (mode == HostSecurityGuard.AuthorizationMode.DISABLED) {
+            null
+        } else {
+            mode.name
+        }
+        hostSecurityGuard.setAuthorizationMode(mode)
+
+        if (mode != HostSecurityGuard.AuthorizationMode.DISABLED) {
+            resetEmergencyHalt()
+        } else {
+            refreshEmergencyOverlay()
+            localMcpServer.stop()
+        }
+
+        // Refresh idle ACP session so `session/new` or `session/load` lazily starts & injects MCP endpoint
+        val snap = acpSessionController.repository.currentSnapshot()
+        if (snap.connectionState == SessionRepository.ConnectionState.READY &&
+            snap.turnPhase == SessionRepository.TurnPhase.IDLE
+        ) {
+            acpSessionController.stopSessionAndProcessGroup(
+                reason = "V2 手机操控配置已更新，下次对话自动注入最新 MCP 端点状态",
+                stopForegroundService = false,
+            )
+        }
+        return localMcpServer.currentEndpoint()
+    }
+
+    fun updateV2UserBlockedPackages(packages: Set<String>): Set<String> {
+        val cleaned = packages.asSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && DeviceToolRegistry.isValidAndroidPackageName(it) }
+            .toSet()
+        secretStore.v2UserBlockedPackages = cleaned
+        hostSecurityGuard.updateUserBlockedPackages(cleaned)
+        return cleaned
+    }
+
+    /**
+     * Executes the V2 3-tier emergency halt sequence:
+     * 1. Trip local `HostSecurityGuard` circuit breaker & drain pending queue (`<= 50ms`)
+     * 2. Force-kill active privileged driver (`Shizuku` / `Root` / `Accessibility`) operations (`<= 500ms`)
+     * 3. Send cooperative ACP `session/cancel` with `acpTimeoutMs` hard `-pgid` fallback.
+     */
+    suspend fun executeThreeTierEmergencyStop(acpTimeoutMs: Long = 2_000L,
+        triggerSource: StopTriggerSource = StopTriggerSource.API,
+        stopProcessAfterCooperativeCancel: Boolean = false,
+        onLocalStopCompleted: ((Long) -> Unit)? = null): EmergencyStopMetrics {
+        val triggerStartNs = System.nanoTime()
+        return executeStopPipeline(triggerStartNs, triggerSource, hostSecurityGuard, localMcpServer,
+            deviceControlRouter, emergencyStopTelemetry, { ms ->
+                localStopMs = ms
+                refreshEmergencyOverlay()
+                onLocalStopCompleted?.invoke(ms)
+            }) { acpSessionController.emergencyStopTurnAndProcess(acpTimeoutMs, stopProcessAfterCooperativeCancel) }
     }
 
     /**
@@ -178,7 +334,7 @@ class RuntimeEnvManager(
         val timedOut: Boolean = false,
     )
 
-    data class Phase1DiagnosticReport(
+    data class RuntimeDiagnosticReport(
         val deviceModel: String,
         val sdkInt: Int,
         val primaryAbi: String,
@@ -189,7 +345,6 @@ class RuntimeEnvManager(
         val uidOutput: String,
         val ldLibraryPathInsideProot: String,
         val aptVersionOutput: String,
-        val aptPkgResult: CommandResult?,
     ) {
         val isNativeArm64Host: Boolean
             get() = primaryAbi == "arm64-v8a"
@@ -203,25 +358,21 @@ class RuntimeEnvManager(
         val isLdLibraryPathClean: Boolean
             get() = ldLibraryPathInsideProot.trim().isEmpty()
 
-        fun toMarkdownEvidence(): String = buildString {
-            appendLine("### Phase 1 运行时底座自检报告")
-            appendLine("- **机型与系统**：`$deviceModel` (`SDK_INT=$sdkInt`, `primaryAbi=$primaryAbi`, `PAGESIZE=$kernelPageSizeBytes`)")
-            appendLine("- **底座版本**：`$bootstrapVersion`")
-            appendLine("- **`libproot.so --version` (检验 `loader-lib` 动态链接)**：`$prootVersionBanner`")
+        fun summary(): String = buildString {
+            appendLine("$deviceModel · API $sdkInt · $primaryAbi · ${kernelPageSizeBytes / 1024} KB 页")
+            appendLine("底座：$bootstrapVersion")
+            appendLine("proot：$prootVersionBanner")
             if (!isNativeArm64Host) {
-                appendLine("- **宿主架构限制提示**：当前设备主 ABI 为 `$primaryAbi`（如 x86_64 Houdini/ndk_translation 模拟器），不支持 ARM64 `ptrace` 拦截；`proot` 子进程命令已跳过，请在原生 `arm64-v8a` 真机执行。")
+                appendLine("当前设备不支持原生 ARM64，已跳过底座命令。")
             } else {
-                appendLine("- **`proot` 内 `id -u`**：`${uidOutput.trim()}` (非 0 普通 UID: `$isNonRootUid`)")
-                appendLine("- **`proot` 内 `LD_LIBRARY_PATH` 隔离**：`${if (isLdLibraryPathClean) "已清理 (<empty>)" else ldLibraryPathInsideProot}`")
-                appendLine("- **`apt --version`**：`${aptVersionOutput.lineSequence().firstOrNull().orEmpty()}`")
+                appendLine("UID：${uidOutput.trim()}（${if (isNonRootUid) "普通用户" else "异常"}）")
+                appendLine("动态库路径：${if (isLdLibraryPathClean) "已清理" else ldLibraryPathInsideProot}")
+                appendLine(aptVersionOutput.lineSequence().firstOrNull().orEmpty())
             }
-            appendLine("- **ELF `PT_LOAD` 页对齐核验**：")
+            appendLine("ELF 页对齐：")
             elfReports.forEach { r ->
                 val hexAlign = "0x" + r.minLoadAlignment.toString(16)
-                appendLine("  - `${r.fileName}`: `min_p_align = $hexAlign` (16KB 兼容: `${r.is16KbPageAligned}`)")
-            }
-            if (aptPkgResult != null) {
-                appendLine("- **`apt update && pkg install -y jq`**：`exitCode=${aptPkgResult.exitCode}`")
+                appendLine("${r.fileName}：$hexAlign（${if (r.isCompatibleWithKernelPageSize(kernelPageSizeBytes)) "兼容" else "不兼容"}）")
             }
         }
     }
@@ -232,7 +383,7 @@ class RuntimeEnvManager(
             val openCert = { context.assets.open(CACERT_ASSET_NAME) }
 
             val summary = if (forceReset) {
-                runCatching { terminalSessionCleanupHook?.invoke() }
+                terminalSessionCleanupHook?.invoke()
                 acpSessionController.stopSessionAndProcessGroup(reason = "正在重置运行时底座...")
                 bootstrapInstaller.resetRuntimePreservingUserData(
                     bootstrapVersion = LOCKED_BOOTSTRAP_VERSION,
@@ -329,28 +480,27 @@ class RuntimeEnvManager(
         workingDir: File = paths.defaultWorkspaceDir,
         timeoutSeconds: Long = 30L,
     ): CommandResult = withContext(Dispatchers.IO) {
-        val pb = ProcessBuilder(command)
-            .directory(workingDir.apply { mkdirs() })
-        pb.environment().clear()
-        pb.environment().putAll(environment)
-
-        val process = pb.start()
+        val group = ProcessGroupLauncher.startInNewProcessGroup(command, environment, workingDir)
+        val process = group.process
         val stdoutRef = AtomicReference("")
         val stderrRef = AtomicReference("")
         val outReader = Thread {
             runCatching {
-                stdoutRef.set(process.inputStream.bufferedReader(StandardCharsets.UTF_8).readText())
+                stdoutRef.set(readBoundedCommandOutput(process.inputStream))
             }
         }.apply { isDaemon = true; start() }
         val errReader = Thread {
             runCatching {
-                stderrRef.set(process.errorStream.bufferedReader(StandardCharsets.UTF_8).readText())
+                stderrRef.set(readBoundedCommandOutput(process.errorStream))
             }
         }.apply { isDaemon = true; start() }
 
-        val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+        val finished = try {
+            process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
+        } finally {
+            group.terminateProcessGroup(gracePeriodMs = 0)
+        }
         if (!finished) {
-            runCatching { process.destroyForcibly() }
             outReader.join(1000L)
             errReader.join(1000L)
             return@withContext CommandResult(
@@ -387,7 +537,7 @@ class RuntimeEnvManager(
         )
     }
 
-    suspend fun runPhase1Diagnostics(runNetworkAptTest: Boolean = false): Phase1DiagnosticReport =
+    suspend fun runRuntimeDiagnostics(): RuntimeDiagnosticReport =
         withContext(Dispatchers.IO) {
             ensureRuntimeReady(forceReset = false)
 
@@ -413,14 +563,11 @@ class RuntimeEnvManager(
                 ),
                 timeoutSeconds = 10L,
             )
-            val prootBanner = (prootVerRes.stdout + "\n" + prootVerRes.stderr)
-                .lineSequence()
-                .map { it.trim() }
-                .firstOrNull { it.contains("5.") || it.contains("proot", ignoreCase = true) }
+            val prootBanner = parseProotVersion(prootVerRes.stdout + "\n" + prootVerRes.stderr)
                 ?: "exit=${prootVerRes.exitCode}"
 
             if (primaryAbi != "arm64-v8a") {
-                return@withContext Phase1DiagnosticReport(
+                return@withContext RuntimeDiagnosticReport(
                     deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
                     sdkInt = Build.VERSION.SDK_INT,
                     primaryAbi = primaryAbi,
@@ -431,7 +578,6 @@ class RuntimeEnvManager(
                     uidOutput = "SKIPPED_NON_ARM64_HOST($primaryAbi)",
                     ldLibraryPathInsideProot = "",
                     aptVersionOutput = "SKIPPED_NON_ARM64_HOST($primaryAbi)",
-                    aptPkgResult = null,
                 )
             }
 
@@ -445,20 +591,7 @@ class RuntimeEnvManager(
                 listOf("${RuntimePaths.TERMUX_PREFIX}/bin/apt", "--version"),
                 timeoutSeconds = 20L,
             )
-            val aptPkgRes = if (runNetworkAptTest) {
-                runProotShortCommand(
-                    innerArgs = listOf(
-                        "${RuntimePaths.TERMUX_PREFIX}/bin/bash",
-                        "-lc",
-                        "DEBIAN_FRONTEND=noninteractive apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y jq && jq --version",
-                    ),
-                    timeoutSeconds = 180L,
-                )
-            } else {
-                null
-            }
-
-            Phase1DiagnosticReport(
+            RuntimeDiagnosticReport(
                 deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
                 sdkInt = Build.VERSION.SDK_INT,
                 primaryAbi = primaryAbi,
@@ -467,16 +600,39 @@ class RuntimeEnvManager(
                 prootVersionBanner = prootBanner,
                 elfReports = elfReports,
                 uidOutput = if (uidRes.exitCode == 0) uidRes.stdout else "ERR(${uidRes.exitCode}): ${uidRes.stderr}",
-                ldLibraryPathInsideProot = ldRes.stdout,
+                ldLibraryPathInsideProot = if (ldRes.exitCode == 0) ldRes.stdout else "检测失败",
                 aptVersionOutput = if (aptVerRes.exitCode == 0) aptVerRes.stdout else "ERR(${aptVerRes.exitCode}): ${aptVerRes.stderr}",
-                aptPkgResult = aptPkgRes,
             )
         }
 
     companion object {
+        internal fun parseProotVersion(output: String): String? =
+            Regex("""(?<![\d.])\d+(?:\.\d+){2,3}(?![\d.])""").find(output)?.value
+
+        internal fun readBoundedCommandOutput(stream: java.io.InputStream): String =
+            stream.bufferedReader(StandardCharsets.UTF_8).use { reader ->
+                val buffer = CharArray(8192)
+                val result = StringBuilder()
+                // Keep draining after the cap so a verbose child cannot block on a full pipe.
+                while (true) {
+                    val count = reader.read(buffer)
+                    if (count < 0) break
+                    result.append(buffer, 0, minOf(count, 64 * 1024 - result.length))
+                }
+                result.toString()
+            }
+
         const val BOOTSTRAP_ASSET_NAME = "bootstrap-aarch64.zip"
         const val CACERT_ASSET_NAME = "cacert.pem"
         const val LOCKED_BOOTSTRAP_VERSION = "bootstrap-2026.11.15-r1+apt.android-7"
+        const val V2_MCP_SERVER_NAME = "agydroid-device"
+
+        internal fun parseSavedV2Mode(raw: String?): HostSecurityGuard.AuthorizationMode =
+            when (raw?.trim()?.uppercase()) {
+                HostSecurityGuard.AuthorizationMode.OBSERVE_ONLY.name -> HostSecurityGuard.AuthorizationMode.OBSERVE_ONLY
+                HostSecurityGuard.AuthorizationMode.FULL_CONTROL.name -> HostSecurityGuard.AuthorizationMode.FULL_CONTROL
+                else -> HostSecurityGuard.AuthorizationMode.DISABLED
+            }
 
         internal suspend fun executeProductionCliLogout(
             paths: RuntimePaths,
@@ -505,6 +661,18 @@ class RuntimeEnvManager(
                 )
                 val group = processGroupStarter(acpInv)
                 try {
+                    thread(isDaemon = true, name = "agy-logout-stderr") {
+                        try {
+                            group.process.errorStream.use { stream ->
+                                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                                while (stream.read(buffer) != -1) {
+                                    // Drain without retaining potentially sensitive CLI diagnostics.
+                                }
+                            }
+                        } catch (_: IOException) {
+                            // Process group termination can close the pipe during a read.
+                        }
+                    }
                     val confirmedRef = AtomicReference(false)
                     val errMsgRef = AtomicReference<String?>(null)
                     val readerThread = Thread {
@@ -545,10 +713,10 @@ class RuntimeEnvManager(
                     }
                     readerThread.join(300L)
                     errMsgRef.get()?.let { rpcErr ->
-                        throw java.io.IOException("CLI logout 返回错误: $rpcErr")
+                        throw IOException("CLI logout 返回错误: $rpcErr")
                     }
                     if (!confirmedRef.get()) {
-                        throw java.io.IOException("CLI logout 未在超时内返回确认响应")
+                        throw IOException("CLI logout 未在超时内返回确认响应")
                     }
                 } finally {
                     group.terminateProcessGroup()

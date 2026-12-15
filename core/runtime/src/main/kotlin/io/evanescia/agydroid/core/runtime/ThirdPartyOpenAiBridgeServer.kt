@@ -28,7 +28,6 @@ import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.SocketException
 import java.net.URI
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
@@ -72,7 +71,7 @@ class ThirdPartyOpenAiBridgeServer(
         explicitNulls = false
     }
 
-    private var serverSocket: ServerSocket? = null
+    private var listener: LoopbackListener? = null
     private var activeEndpoint: BridgeEndpoint? = null
 
     @Volatile
@@ -101,7 +100,7 @@ class ThirdPartyOpenAiBridgeServer(
         this.httpProxyProvider = httpProxyProvider
 
         val existing = activeEndpoint
-        val existingSocket = serverSocket
+        val existingSocket = listener
         if (existing != null && existingSocket != null && !existingSocket.isClosed) {
             return@synchronized existing
         }
@@ -114,32 +113,9 @@ class ThirdPartyOpenAiBridgeServer(
             baseUrl = "http://127.0.0.1:${socket.localPort}",
             bridgeToken = token,
         )
-        serverSocket = socket
         activeEndpoint = endpoint
-
-        Thread(
-            {
-                while (!socket.isClosed) {
-                    val clientSocket = try {
-                        socket.accept()
-                    } catch (_: SocketException) {
-                        break
-                    } catch (_: IOException) {
-                        continue
-                    }
-                    Thread(
-                        { handleConnection(clientSocket, endpoint.bridgeToken) },
-                        "agydroid-tp-bridge-conn",
-                    ).apply {
-                        isDaemon = true
-                        start()
-                    }
-                }
-            },
-            "agydroid-tp-bridge-accept-${endpoint.port}",
-        ).apply {
-            isDaemon = true
-            start()
+        listener = LoopbackListener(socket).apply {
+            start("agydroid-api") { client -> handleConnection(client, endpoint) }
         }
 
         endpoint
@@ -150,8 +126,8 @@ class ThirdPartyOpenAiBridgeServer(
     }
 
     private fun stopInternal() {
-        runCatching { serverSocket?.close() }
-        serverSocket = null
+        listener?.close()
+        listener = null
         activeEndpoint = null
     }
 
@@ -254,9 +230,9 @@ class ThirdPartyOpenAiBridgeServer(
         }
     }
 
-    private fun handleConnection(socket: Socket, expectedBridgeToken: String) {
+    private fun handleConnection(socket: Socket, endpoint: BridgeEndpoint) {
         socket.use { client ->
-            client.soTimeout = 180_000
+            client.soTimeout = 5_000
             val input = BufferedInputStream(client.getInputStream())
             val output = client.getOutputStream()
 
@@ -273,9 +249,12 @@ class ThirdPartyOpenAiBridgeServer(
             val queryParams = OAuthBridgeServer.parseQueryMap(rawQuery)
 
             val headers = LinkedHashMap<String, String>()
+            var headerBytes = 0
             while (true) {
-                val hLine = readHeaderLine(input) ?: break
+                val hLine = readHeaderLine(input) ?: return
                 if (hLine.isEmpty()) break
+                headerBytes += hLine.length + 2
+                if (headerBytes > 32 * 1024) return
                 val colon = hLine.indexOf(':')
                 if (colon > 0) {
                     val k = hLine.substring(0, colon).trim().lowercase()
@@ -298,11 +277,12 @@ class ThirdPartyOpenAiBridgeServer(
                 ?: queryParams["key"]
                 ?: headers["authorization"]?.removePrefix("Bearer ")?.removePrefix("bearer ")?.trim()
 
-            if (!constantTimeEquals(expectedBridgeToken, providedToken)) {
+            if (!constantTimeEquals(endpoint.bridgeToken, providedToken)) {
                 writeJsonResponse(output, 401, "Unauthorized", geminiErrorJson(401, "Invalid local AgyDroid bridge token"))
                 return
             }
 
+            client.soTimeout = 180_000
             val bodyBytes = try {
                 readHttpBody(input, headers)
             } catch (ioe: IOException) {
@@ -330,8 +310,10 @@ class ThirdPartyOpenAiBridgeServer(
                 return
             }
 
-            val config = configProvider()
-            val apiKey = apiKeyProvider()
+            val (config, apiKey) = synchronized(lock) {
+                if (activeEndpoint !== endpoint) return
+                configProvider() to apiKeyProvider()
+            }
             if (config == null || apiKey.isNullOrBlank()) {
                 writeJsonResponse(
                     output,
@@ -1138,12 +1120,13 @@ class ThirdPartyOpenAiBridgeServer(
                 }
                 sb.append(b.toChar())
             }
-            return sb.toString()
+            throw IOException("HTTP header too long")
         }
 
-        private fun readHttpBody(input: BufferedInputStream, headers: Map<String, String>): ByteArray {
+        internal fun readHttpBody(input: BufferedInputStream, headers: Map<String, String>): ByteArray {
             val transferEncoding = headers["transfer-encoding"].orEmpty().lowercase()
-            if ("chunked" in transferEncoding) {
+            if (transferEncoding.isNotEmpty()) {
+                if (transferEncoding != "chunked" || "content-length" in headers) throw IOException("Invalid framing")
                 val out = ByteArrayOutputStream()
                 while (true) {
                     val sizeLine = readHeaderLine(input)?.substringBefore(';')?.trim()
@@ -1151,14 +1134,10 @@ class ThirdPartyOpenAiBridgeServer(
                     val chunkSize = sizeLine.toIntOrNull(16)
                         ?: throw IOException("Invalid chunk size: $sizeLine")
                     if (chunkSize == 0) {
-                        // Consume trailing CRLF / trailer headers
-                        while (true) {
-                            val trailer = readHeaderLine(input) ?: break
-                            if (trailer.isEmpty()) break
-                        }
+                        // This local bridge serves one request per connection.
                         break
                     }
-                    if (out.size() + chunkSize > MAX_REQUEST_BODY_BYTES) {
+                    if (chunkSize < 0 || chunkSize > MAX_REQUEST_BODY_BYTES - out.size()) {
                         throw IOException("Request body exceeds ${MAX_REQUEST_BODY_BYTES}B limit")
                     }
                     val buf = ByteArray(chunkSize)
@@ -1170,14 +1149,14 @@ class ThirdPartyOpenAiBridgeServer(
                     }
                     out.write(buf)
                     // Consume chunk trailing CRLF
-                    readHeaderLine(input)
+                    if (readHeaderLine(input) != "") throw IOException("Invalid chunk delimiter")
                 }
                 return out.toByteArray()
             }
 
-            val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
-            if (contentLength <= 0) return ByteArray(0)
-            if (contentLength > MAX_REQUEST_BODY_BYTES) {
+            val contentLength = (headers["content-length"] ?: "0").toIntOrNull()
+                ?: throw IOException("Invalid Content-Length")
+            if (contentLength !in 0..MAX_REQUEST_BODY_BYTES) {
                 throw IOException("Content-Length ($contentLength) exceeds limit")
             }
             val body = ByteArray(contentLength)

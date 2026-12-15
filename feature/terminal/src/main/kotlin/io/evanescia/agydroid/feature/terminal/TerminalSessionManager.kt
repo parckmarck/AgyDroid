@@ -15,6 +15,7 @@ import com.termux.view.TerminalView
 import io.evanescia.agydroid.core.runtime.AgyAuthManager
 import io.evanescia.agydroid.core.runtime.ElfAlignmentInspector
 import io.evanescia.agydroid.core.runtime.RuntimeEnvManager
+import io.evanescia.agydroid.core.runtime.SensitiveLogSanitizer
 import io.evanescia.agydroid.core.runtime.StorageWorkspaceHelper
 import java.io.File
 import java.util.zip.ZipFile
@@ -168,11 +169,11 @@ class TerminalSessionManager private constructor(
                         } else {
                             "初始化内嵌 PTY 终端失败：${unwrapped.message ?: unwrapped::class.simpleName}"
                         }
-                        Log.e(TAG, reason, unwrapped)
+                        Log.e(TAG, SensitiveLogSanitizer.redact(reason))
                         _uiState.value = _uiState.value.copy(
                             initializing = false,
                             isNativePtyCompatible = false,
-                            fatalPtyError = reason,
+                            fatalPtyError = SensitiveLogSanitizer.redact(reason),
                         )
                     },
                 )
@@ -219,12 +220,11 @@ class TerminalSessionManager private constructor(
         }
     }
 
-    fun closeAllSessions() {
-        val currentTabs = _uiState.value.tabs
-        currentTabs.forEach { tab ->
-            terminateTerminalSessionSafely(tab.session)
+    private suspend fun closeAllSessions() = kotlinx.coroutines.withContext(Dispatchers.Main.immediate) {
+        mutex.withLock {
+            _uiState.value.tabs.forEach { terminateTerminalSessionSafely(it.session) }
+            _uiState.value = UiState()
         }
-        _uiState.value = UiState()
     }
 
     fun writeTextToActiveSession(text: String) {
@@ -392,11 +392,11 @@ class TerminalSessionManager private constructor(
             override fun getTerminalCursorStyle(): Int = 0
 
             override fun logError(tag: String?, message: String?) {
-                if (!message.isNullOrBlank()) Log.e(tag ?: TAG, message)
+                if (!message.isNullOrBlank()) Log.e(tag ?: TAG, SensitiveLogSanitizer.redact(message))
             }
 
             override fun logWarn(tag: String?, message: String?) {
-                if (!message.isNullOrBlank()) Log.w(tag ?: TAG, message)
+                if (!message.isNullOrBlank()) Log.w(tag ?: TAG, SensitiveLogSanitizer.redact(message))
             }
 
             override fun logInfo(tag: String?, message: String?) = Unit
@@ -404,11 +404,11 @@ class TerminalSessionManager private constructor(
             override fun logVerbose(tag: String?, message: String?) = Unit
 
             override fun logStackTraceWithMessage(tag: String?, message: String?, e: Exception?) {
-                Log.e(tag ?: TAG, message.orEmpty(), e)
+                Log.e(tag ?: TAG, SensitiveLogSanitizer.redact("${message.orEmpty()} ${e?.message.orEmpty()}"))
             }
 
             override fun logStackTrace(tag: String?, e: Exception?) {
-                Log.e(tag ?: TAG, "Terminal exception", e)
+                logStackTraceWithMessage(tag, "Terminal exception", e)
             }
         }
 
@@ -457,8 +457,7 @@ class TerminalSessionManager private constructor(
             }
             if (report == null || !report.isCompatibleWithKernelPageSize(kernelPageSizeBytes)) {
                 val actualHex = "0x" + (report?.minLoadAlignment ?: 0L).toString(16)
-                val reqHex = "0x" + kernelPageSizeBytes.toString(16)
-                return "当前设备内核页大小为 ${kernelPageSizeBytes}B (16KB Page Size)，而当前内置终端库 libtermux.so (v0.118.1) 的 ELF PT_LOAD 段最小对齐为 $actualHex (< $reqHex)。为避免视图尺寸初始化时触发 JNI 未捕获加载崩溃，已在挂接视图前主动禁用内嵌终端；「对话」视图与常驻 ACP 功能不受影响。"
+                return "终端库与本机 ${kernelPageSizeBytes / 1024}KB 内存页不兼容（对齐值 $actualHex），已停用终端。对话仍可使用。"
             }
             return null
         }

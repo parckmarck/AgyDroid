@@ -58,6 +58,7 @@ class BootstrapInstaller(
     /**
      * Installs the bootstrap archive if not yet installed or when version changed.
      */
+    @Synchronized
     fun installIfNeeded(
         bootstrapVersion: String,
         openBootstrapZip: () -> InputStream,
@@ -81,6 +82,7 @@ class BootstrapInstaller(
     /**
      * Rebuilds `files/usr` from scratch while strictly preserving `files/home` and `files/bin/agy`.
      */
+    @Synchronized
     fun resetRuntimePreservingUserData(
         bootstrapVersion: String,
         openBootstrapZip: () -> InputStream,
@@ -105,6 +107,11 @@ class BootstrapInstaller(
 
         val stagingDir = paths.usrStagingDir
         val oldDir = paths.usrOldDir
+        val usrDir = paths.usrDir
+        // Recover a process death between the two renames before discarding any staging files.
+        if (!Files.exists(usrDir.toPath(), LinkOption.NOFOLLOW_LINKS) &&
+            Files.isDirectory(oldDir.toPath(), LinkOption.NOFOLLOW_LINKS) && !oldDir.renameTo(usrDir)
+        ) throw IOException("Failed restoring interrupted runtime swap")
         deleteTreeNoFollow(stagingDir)
         deleteTreeNoFollow(oldDir)
         stagingDir.mkdirs()
@@ -176,7 +183,6 @@ class BootstrapInstaller(
             versionMarker.writeText(bootstrapVersion, StandardCharsets.UTF_8)
 
             // Atomic directory replacement without touching files/home or files/bin
-            val usrDir = paths.usrDir
             if (Files.exists(usrDir.toPath(), LinkOption.NOFOLLOW_LINKS)) {
                 if (!usrDir.renameTo(oldDir)) {
                     throw IOException("Failed moving existing usr directory to usr.old")

@@ -2,13 +2,13 @@ package io.evanescia.agydroid.feature.chat
 
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Context
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -16,24 +16,22 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -51,9 +49,13 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -77,24 +79,13 @@ import io.evanescia.agydroid.core.runtime.ModelAndEffortCatalog
 import io.evanescia.agydroid.core.runtime.PowerKeepAliveHelper
 import io.evanescia.agydroid.core.runtime.ReasoningEffortLevel
 import io.evanescia.agydroid.core.runtime.RuntimeEnvManager
+import io.evanescia.agydroid.core.runtime.SensitiveLogSanitizer
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun ChatScreen(
-    runtimeEnvManager: RuntimeEnvManager? = null,
-) {
-    if (runtimeEnvManager == null) {
-        Box(
-            modifier = Modifier.fillMaxSize().padding(24.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text("ACP 会话未绑定 RuntimeEnvManager")
-        }
-        return
-    }
-
+fun ChatScreen(runtimeEnvManager: RuntimeEnvManager) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val controller: AcpSessionController = runtimeEnvManager.acpSessionController
@@ -160,10 +151,32 @@ fun ChatScreen(
         }
     }
 
-    // Keep timeline scrolled to the latest message while turns progress
-    LaunchedEffect(uiState.timeline.size, uiState.timeline.lastOrNull()) {
-        if (uiState.timeline.isNotEmpty()) {
-            listState.animateScrollToItem(uiState.timeline.size - 1)
+    // Keep the reader's position while selecting text or reading earlier messages.
+    val lastEntry = uiState.timeline.lastOrNull()
+    LaunchedEffect(lastEntry?.entryId) {
+        val last = lastEntry ?: return@LaunchedEffect
+        val visibleEnd = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index
+        if (last is SessionRepository.TimelineEntry.UserMessage ||
+            visibleEnd == null || visibleEnd >= uiState.timeline.lastIndex - 1
+        ) {
+            listState.scrollToItem(uiState.timeline.lastIndex)
+        }
+    }
+
+    val streamingEntry = (lastEntry as? SessionRepository.TimelineEntry.AgentMessage)?.takeIf { it.isStreaming }
+    LaunchedEffect(streamingEntry?.entryId) {
+        val id = streamingEntry?.entryId ?: return@LaunchedEffect
+        var previousHeight = 0
+        snapshotFlow { listState.layoutInfo }.collect { layout ->
+            val item = layout.visibleItemsInfo.lastOrNull()?.takeIf { it.key == id }
+            val height = item?.size ?: 0
+            if (item != null && previousHeight > 0 && height > previousHeight && !listState.isScrollInProgress) {
+                val bottom = layout.viewportEndOffset - layout.afterContentPadding
+                if (item.offset + previousHeight <= bottom && item.offset + height > bottom) {
+                    listState.scrollBy((item.offset + height - bottom).toFloat())
+                }
+            }
+            previousHeight = height
         }
     }
 
@@ -199,7 +212,7 @@ fun ChatScreen(
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
-                        text = "✦ " + (uiState.activeSessionTitle?.takeIf { it.isNotBlank() } ?: "绯英对话裁定台"),
+                        text = uiState.activeSessionTitle?.takeIf { it.isNotBlank() } ?: "AgyDroid",
                         style = MaterialTheme.typography.titleMedium,
                         color = EvanesciaPalette.FrostText,
                     )
@@ -263,15 +276,15 @@ fun ChatScreen(
                             Text("新建会话", style = MaterialTheme.typography.labelMedium)
                         }
 
-                        if (uiState.connectionState != SessionRepository.ConnectionState.READY || uiState.supportsHistoryLoad) {
+                        if (uiState.supportsHistoryLoad) {
                             FeiyingOutlinedButton(
-                                enabled = uiState.turnPhase == SessionRepository.TurnPhase.IDLE &&
-                                    uiState.supportsHistoryLoad,
+                                enabled = uiState.turnPhase == SessionRepository.TurnPhase.IDLE,
                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                                 onClick = {
                                     scope.launch {
-                                        controller.refreshAvailableSessions()
-                                        showHistoryDialog = true
+                                        controller.refreshAvailableSessions().onSuccess {
+                                            showHistoryDialog = true
+                                        }.onFailure { composerFeedback = "读取历史会话失败：${it.message}" }
                                     }
                                 },
                             ) {
@@ -399,12 +412,12 @@ fun ChatScreen(
                             verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
                             Text(
-                                text = "✦ 尺刀裁定就绪 | 开始与 Antigravity 对话",
+                                text = "开始与 Antigravity 对话",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = EvanesciaPalette.SakuraSoft,
                             )
                             Text(
-                                text = "当前工作区：${uiState.workspacePath.ifBlank { runtimeEnvManager.paths.defaultWorkspaceDir.path }}\n支持图文提问、40ms 流式节流 Markdown 代码块复制、锁屏后台保活与分级工具权限审批。",
+                                text = "当前工作区：${uiState.workspacePath.ifBlank { runtimeEnvManager.paths.defaultWorkspaceDir.path }}",
                                 style = MaterialTheme.typography.bodySmall,
                             )
                         }
@@ -416,12 +429,15 @@ fun ChatScreen(
                 items = uiState.timeline,
                 key = { it.entryId },
             ) { entry ->
-                when (entry) {
-                    is SessionRepository.TimelineEntry.UserMessage -> UserMessageBubble(entry)
-                    is SessionRepository.TimelineEntry.AgentMessage -> AgentMessageBubble(context, entry)
-                    is SessionRepository.TimelineEntry.ToolCallCard -> ToolCallTimelineCard(entry)
-                    is SessionRepository.TimelineEntry.PlanCard -> PlanTimelineCard(entry)
-                    is SessionRepository.TimelineEntry.SystemBanner -> SystemBannerCard(entry)
+                // Selection must not span recycled LazyColumn items.
+                SelectionContainer {
+                    when (entry) {
+                        is SessionRepository.TimelineEntry.UserMessage -> UserMessageBubble(entry)
+                        is SessionRepository.TimelineEntry.AgentMessage -> AgentMessageBubble(entry)
+                        is SessionRepository.TimelineEntry.ToolCallCard -> ToolCallTimelineCard(entry)
+                        is SessionRepository.TimelineEntry.PlanCard -> PlanTimelineCard(entry)
+                        is SessionRepository.TimelineEntry.SystemBanner -> SystemBannerCard(entry)
+                    }
                 }
             }
         }
@@ -445,7 +461,7 @@ fun ChatScreen(
 
                 if (uiState.connectionState == SessionRepository.ConnectionState.READY && !uiState.supportsImageInput) {
                     Text(
-                        text = "提示：当前 agy 版本未开启图片理解能力 (promptCapabilities.image == false)，已禁用选图。",
+                        text = "当前 agy 版本不支持图片输入。",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -479,6 +495,7 @@ fun ChatScreen(
                     uiState.supportsImageInput
                 val canSend = uiState.turnPhase == SessionRepository.TurnPhase.IDLE &&
                     !compressingImage &&
+                    (imageAllowed || pendingImages.isEmpty()) &&
                     (inputText.isNotBlank() || pendingImages.isNotEmpty())
 
                 FlowRow(
@@ -503,13 +520,19 @@ fun ChatScreen(
                             onClick = {
                                 val textSnapshot = inputText
                                 val imagesSnapshot = pendingImages.toList()
-                                inputText = ""
-                                pendingImages.clear()
                                 composerFeedback = null
-                                controller.submitPrompt(
+                                val accepted = controller.submitPrompt(
                                     text = textSnapshot,
                                     images = imagesSnapshot,
-                                )
+                                ) { error ->
+                                    scope.launch {
+                                        composerFeedback = "发送失败：${SensitiveLogSanitizer.redact(error.message.orEmpty())}"
+                                    }
+                                }
+                                if (accepted) {
+                                    inputText = ""
+                                    pendingImages.clear()
+                                }
                             },
                         ) {
                             Text("发送")
@@ -722,7 +745,7 @@ fun ChatScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = "同步作用于 ACP 会话 thought_level、第三方推理接口 reasoning_effort 以及内嵌终端 agy --effort。",
+                        text = "设置将用于聊天和终端，实际可选档位取决于模型。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -779,6 +802,35 @@ fun ChatScreen(
 }
 
 @Composable
+private fun CopyButton(text: String, label: String = "复制") {
+    val content = copyableText(text) ?: return
+    val context = LocalContext.current
+    var feedback by remember { mutableStateOf<String?>(null) }
+    var attempt by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(attempt) {
+        if (attempt > 0) {
+            delay(1_800)
+            feedback = null
+        }
+    }
+    DisableSelection {
+        TextButton(
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            onClick = {
+                feedback = try {
+                    checkNotNull(context.getSystemService(ClipboardManager::class.java))
+                        .setPrimaryClip(ClipData.newPlainText("AgyDroid", content))
+                    "已复制"
+                } catch (_: RuntimeException) {
+                    "复制失败"
+                }
+                attempt++
+            },
+        ) { Text(feedback ?: label) }
+    }
+}
+
+@Composable
 private fun UserMessageBubble(entry: SessionRepository.TimelineEntry.UserMessage) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -805,6 +857,7 @@ private fun UserMessageBubble(entry: SessionRepository.TimelineEntry.UserMessage
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                     )
+                    CopyButton(entry.text)
                 }
             }
         }
@@ -812,11 +865,7 @@ private fun UserMessageBubble(entry: SessionRepository.TimelineEntry.UserMessage
 }
 
 @Composable
-private fun AgentMessageBubble(
-    context: Context,
-    entry: SessionRepository.TimelineEntry.AgentMessage,
-) {
-    // Memoize parsed Markdown blocks for historical bubbles; active streaming bubble updates at 40ms intervals
+private fun AgentMessageBubble(entry: SessionRepository.TimelineEntry.AgentMessage) {
     val parsedDoc = remember(entry.entryId, entry.text) {
         MarkdownBlockParser.parse(entry.text)
     }
@@ -828,18 +877,18 @@ private fun AgentMessageBubble(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             if (entry.thoughtText.isNotBlank()) {
-                Text(
-                    text = if (showThought) "▼ 收起思考过程" else "▶ 查看思考过程 (${entry.thoughtText.length} 字)",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.clickable { showThought = !showThought },
-                )
+                DisableSelection {
+                    TextButton(onClick = { showThought = !showThought }) {
+                        Text(if (showThought) "收起思考过程" else "展开思考过程")
+                    }
+                }
                 if (showThought) {
                     Text(
                         text = entry.thoughtText,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    CopyButton(entry.thoughtText, "复制思考过程")
                 }
             }
 
@@ -870,20 +919,16 @@ private fun AgentMessageBubble(
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                Text(
-                                    text = block.language.ifBlank { "code" },
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                                Text(
-                                    text = "复制",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.clickable {
-                                        val cm = context.getSystemService(ClipboardManager::class.java)
-                                        cm?.setPrimaryClip(ClipData.newPlainText("code", block.code))
-                                    },
-                                )
+                                DisableSelection {
+                                    Text(
+                                        text = block.language.ifBlank { "code" },
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f),
+                                        maxLines = 1,
+                                    )
+                                }
+                                CopyButton(block.code)
                             }
                             Text(
                                 text = block.code,
@@ -917,12 +962,20 @@ private fun AgentMessageBubble(
                 }
             }
 
-            if (entry.isStreaming) {
-                Text(
-                    text = "▍生成中...",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                CopyButton(entry.text, "复制全文")
+                if (entry.isStreaming) {
+                    DisableSelection {
+                        Text(
+                            text = "▍生成中...",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                }
             }
         }
     }
@@ -934,9 +987,7 @@ private fun ToolCallTimelineCard(entry: SessionRepository.TimelineEntry.ToolCall
 
     Card(
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable { expanded = !expanded },
+        modifier = Modifier.fillMaxWidth(),
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
@@ -957,13 +1008,20 @@ private fun ToolCallTimelineCard(entry: SessionRepository.TimelineEntry.ToolCall
                     style = MaterialTheme.typography.labelSmall,
                 )
             }
-            if (expanded && !entry.detailText.isNullOrBlank()) {
-                Spacer(modifier = Modifier.height(2.dp))
-                Text(
-                    text = entry.detailText.orEmpty(),
-                    fontFamily = FontFamily.Monospace,
-                    style = MaterialTheme.typography.bodySmall,
-                )
+            entry.detailText?.takeIf { it.isNotBlank() }?.let { details ->
+                DisableSelection {
+                    TextButton(onClick = { expanded = !expanded }) {
+                        Text(if (expanded) "收起详情" else "展开详情")
+                    }
+                }
+                if (expanded) {
+                    Text(
+                        text = details,
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    CopyButton(details, "复制详情")
+                }
             }
         }
     }
@@ -977,14 +1035,9 @@ private fun PlanTimelineCard(entry: SessionRepository.TimelineEntry.PlanCard) {
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
             Text(text = "执行计划", style = MaterialTheme.typography.titleSmall)
-            entry.entries.forEach { step ->
-                val icon = when (step.status) {
-                    "completed", "done" -> "✓"
-                    "in_progress" -> "●"
-                    else -> "○"
-                }
-                Text(text = "$icon ${step.content}", style = MaterialTheme.typography.bodySmall)
-            }
+            val plan = remember(entry.entries) { planText(entry.entries) }
+            Text(text = plan, style = MaterialTheme.typography.bodySmall)
+            CopyButton(plan, "复制计划")
         }
     }
 }
@@ -1092,25 +1145,15 @@ private fun PermissionApprovalDialog(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     prompt.options.forEach { opt ->
-                        when {
-                            opt.kind.startsWith("allow") -> {
-                                if (opt.kind == "allow_once") {
-                                    FeiyingBladeButton(onClick = { onSelectOption(opt.optionId) }) {
-                                        Text(opt.name.ifBlank { "允许一次" })
-                                    }
-                                } else {
-                                    FeiyingOutlinedButton(
-                                        highlighted = true,
-                                        onClick = { onSelectOption(opt.optionId) },
-                                    ) {
-                                        Text(opt.name.ifBlank { "始终允许" })
-                                    }
-                                }
+                        when (opt.kind) {
+                            "allow_once" -> FeiyingBladeButton(onClick = { onSelectOption(opt.optionId) }) {
+                                Text("允许一次")
                             }
-                            else -> {
-                                FeiyingOutlinedButton(onClick = { onSelectOption(opt.optionId) }) {
-                                    Text(opt.name.ifBlank { "拒绝" })
-                                }
+                            "allow_always" -> FeiyingOutlinedButton(onClick = { onSelectOption(opt.optionId) }) {
+                                Text("始终允许")
+                            }
+                            "reject_once", "reject_always" -> FeiyingOutlinedButton(onClick = { onSelectOption(opt.optionId) }) {
+                                Text(if (opt.kind == "reject_once") "拒绝一次" else "始终拒绝")
                             }
                         }
                     }

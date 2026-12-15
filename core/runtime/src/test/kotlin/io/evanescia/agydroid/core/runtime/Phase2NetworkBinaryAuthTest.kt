@@ -16,6 +16,13 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
@@ -27,11 +34,108 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.GZIPOutputStream
 
 class Phase2NetworkBinaryAuthTest {
+    @Test
+    fun `generic JSON secrets are redacted case insensitively including escaped quotes`() {
+        for (name in listOf("Token", "KEY", "secret", "PassWord", "Authorization")) {
+            val raw = """{"$name" : "private\"value","publicKey":"visible"}"""
+            assertEquals("""{"$name":"[REDACTED]","publicKey":"visible"}""", SensitiveLogSanitizer.redact(raw))
+        }
+    }
+
+    @Test
+    fun `long and truncated JSON credentials are redacted without consuming the next line`() {
+        val longValue = "x".repeat(32_000)
+        val raw = """{"token":"$longValue","key":"$longValue""" + "\nstatus=ok"
+        assertEquals(
+            """{"token":"[REDACTED]","key":"[REDACTED]"""" + "\nstatus=ok",
+            SensitiveLogSanitizer.redact(raw),
+        )
+    }
+
+    @Test
+    fun `credentials in request headers and query parameters are redacted`() {
+        for (header in listOf("Authorization", "Proxy-Authorization", "x-api-key", "X-Goog-Api-Key")) {
+            val raw = "$header: Basic sample\r\nContent-Length: 0"
+            assertEquals("$header: [REDACTED]\r\nContent-Length: 0", SensitiveLogSanitizer.redact(raw))
+        }
+        assertEquals(
+            "?token=[REDACTED]&page=2&secret=[REDACTED]&password=[REDACTED]",
+            SensitiveLogSanitizer.redact("?token=sample&page=2&secret=sample&password=sample"),
+        )
+    }
+
+    @Test
+    fun `callback must match the login state and have one unambiguous outcome`() {
+        val bridge = OAuthBridgeServer()
+        val url = "http://localhost:43567/callback?"
+        for (query in listOf("code=a", "code=a&state=old", "code=a&code=b&state=s", "code=a&error=e&state=s",
+            "code=a&state&state=s", "code&code=a&state=s")) {
+            assertTrue(runCatching {
+                bridge.validateManualCallbackUrl(url + query, expectedCallbackPort = 43567, expectedState = "s")
+            }.isFailure)
+        }
+        assertTrue(bridge.validateManualCallbackUrl(url + "code=a&state=s", expectedState = "s").hasAuthCode)
+        assertTrue(runCatching { bridge.parseAndValidateOutboundAuthUrl("http://localhost:2345") }.isFailure)
+    }
+
+    @get:org.junit.Rule
+    val tempFolder = org.junit.rules.TemporaryFolder()
+
+    private fun loopbackMockUrl(server: MockWebServer, path: String): String {
+        val cleanPath = if (path.startsWith("/")) path else "/$path"
+        return "http://127.0.0.1:${server.port}$cleanPath"
+    }
+
+    @Test
+    fun `listener closes the client when the handler fails before taking ownership`() {
+        val server = ServerSocket(0, 1, InetAddress.getLoopbackAddress())
+        val listener = LoopbackListener(server)
+        try {
+            listener.start("test-bridge") { throw IOException("early handler failure") }
+            Socket(server.inetAddress, server.localPort).use { client ->
+                client.soTimeout = 3_000
+                assertEquals(-1, client.getInputStream().read())
+            }
+        } finally {
+            listener.close()
+        }
+    }
+
+    @Test
+    fun `proxy selection defers address resolution and bypasses loopback`() {
+        for ((scheme, type) in listOf("http" to Proxy.Type.HTTP, "socks5" to Proxy.Type.SOCKS)) {
+            val selector = OkHttpProxyFactory.buildExternalClient("$scheme://192.0.2.10:8080").proxySelector
+            val proxy = selector.select(URI("https://example.org")).single()
+            assertEquals(type, proxy.type())
+            val address = proxy.address() as InetSocketAddress
+            assertTrue(address.isUnresolved)
+            assertEquals("192.0.2.10", address.hostString)
+            assertEquals(8080, address.port)
+            for (host in listOf("127.0.0.1", "localhost", "[::1]")) {
+                assertEquals(Proxy.NO_PROXY, selector.select(URI("http://$host:8080")).single())
+            }
+        }
+    }
+
+    @Test
+    fun `logout clears encrypted secrets but never claims to purge a linked credential directory`() = runBlocking {
+        val paths = RuntimePaths.fromAppDataDir(tempFolder.newFolder("linked-gemini"), "/system/lib64")
+        paths.homeDir.mkdirs()
+        val outside = tempFolder.newFolder("outside-gemini")
+        val creds = File(outside, "oauth_creds.json").apply { writeText("untouched fixture") }
+        Files.createSymbolicLink(paths.geminiDir.toPath(), outside.toPath())
+        val store = InMemoryRuntimeSecretStore().apply { geminiApiKey = "fixture" }
+        val result = AgyAuthManager(paths = paths, secretStore = store).logoutDetailed()
+        assertFalse(result.localPurgeVerified)
+        assertTrue(result.secretsCleared)
+        assertNull(store.geminiApiKey)
+        assertEquals("untouched fixture", creds.readText())
+    }
 
     @Test
     fun `four-channel probe keeps browser channel independent and bypasses dead proxy on loopback`() = runBlocking {
         val server = MockWebServer()
-        server.start()
+        server.start(java.net.InetAddress.getByName("127.0.0.1"), 0)
         try {
             server.enqueue(
                 MockResponse()
@@ -47,7 +151,7 @@ class Phase2NetworkBinaryAuthTest {
             val report = probe.probeAll(
                 httpProxyUrl = "http://user1:secretPass@127.0.0.1:1",
                 systemVpnActive = false,
-                manifestUrl = server.url("/manifests/android_arm64.json").toString(),
+                manifestUrl = loopbackMockUrl(server, "/manifests/android_arm64.json"),
                 cliProbeRunner = { _, _ ->
                     NetworkProbe.CliProbeOutcome(exitCode = 0, httpStatusCode = 404)
                 },
@@ -85,13 +189,13 @@ class Phase2NetworkBinaryAuthTest {
     fun `official download enforces HTTPS, verifies SHA-512 on tar_gz, and installs atomically`() = runBlocking {
         val appRoot = Files.createTempDirectory("agydroid-official-dl").toFile()
         val server = MockWebServer()
-        server.start()
+        server.start(java.net.InetAddress.getByName("127.0.0.1"), 0)
         try {
             val paths = RuntimePaths.fromAppDataDir(appRoot, "/lib/arm64")
             val secretStore = InMemoryRuntimeSecretStore()
 
             // 1. Production manager (allowLoopbackHttpForTesting = false) MUST reject plain HTTP URLs
-            val strictMgr = AgyBinaryManager(paths = paths, secretStore = secretStore)
+            val strictMgr = AgyBinaryManager(paths, secretStore, smokeTester = scriptSmokeTester(paths))
             try {
                 strictMgr.fetchOfficialManifest("http://example.com/manifests/android_arm64.json")
                 fail("Expected InsecureTransportException for non-HTTPS manifest URL")
@@ -124,7 +228,7 @@ class Phase2NetworkBinaryAuthTest {
             )
 
             // 2a. Tampered SHA-512 must abort and leave bin/agy absent
-            val archiveUrl1 = server.url("/cli_android_arm64.tar.gz").toString()
+            val archiveUrl1 = loopbackMockUrl(server, "/cli_android_arm64.tar.gz")
             server.enqueue(
                 MockResponse().setResponseCode(200).setBody(
                     """{"version":"1.5.18","url":"$archiveUrl1","sha512":"${"0".repeat(128)}"}""",
@@ -132,7 +236,7 @@ class Phase2NetworkBinaryAuthTest {
             )
             server.enqueue(MockResponse().setResponseCode(200).setBody(okio.Buffer().write(tarGzBytes)))
             try {
-                testMgr.installFromOfficialRelease(manifestUrl = server.url("/manifest.json").toString())
+                testMgr.installFromOfficialRelease(manifestUrl = loopbackMockUrl(server, "/manifest.json"))
                 fail("Expected HashVerificationException on tampered SHA-512")
             } catch (_: HashVerificationException) {
                 // Expected
@@ -140,7 +244,7 @@ class Phase2NetworkBinaryAuthTest {
             assertFalse(paths.agyBinary.exists())
 
             // 2b. Valid SHA-512 succeeds through all 5 steps
-            val archiveUrl2 = server.url("/cli_android_arm64_ok.tar.gz").toString()
+            val archiveUrl2 = loopbackMockUrl(server, "/cli_android_arm64_ok.tar.gz")
             server.enqueue(
                 MockResponse().setResponseCode(200).setBody(
                     """{"version":"1.5.18","url":"$archiveUrl2","sha512":"$actualSha512"}""",
@@ -149,7 +253,7 @@ class Phase2NetworkBinaryAuthTest {
             server.enqueue(MockResponse().setResponseCode(200).setBody(okio.Buffer().write(tarGzBytes)))
 
             val installRes = testMgr.installFromOfficialRelease(
-                manifestUrl = server.url("/manifest_ok.json").toString(),
+                manifestUrl = loopbackMockUrl(server, "/manifest_ok.json"),
             )
             assertTrue(paths.agyBinary.isFile && paths.agyBinary.canExecute())
             assertEquals("1.5.18", installRes.metadata.version)
@@ -161,6 +265,98 @@ class Phase2NetworkBinaryAuthTest {
         } finally {
             server.shutdown()
             BootstrapInstaller.deleteTreeNoFollow(appRoot)
+        }
+    }
+
+    @Test fun failedFinalProbeRestoresUnverifiedCurrentWithoutBackup() =
+        verifyInstallTransaction(backup = false, currentHealthy = false, finalHealthy = false)
+
+    @Test fun failedFinalProbePrefersHealthyBackupOverUnverifiedCurrent() =
+        verifyInstallTransaction(backup = true, currentHealthy = false, finalHealthy = false)
+
+    @Test fun failedBackupProbeFallsBackToPrivateCopy() =
+        verifyInstallTransaction(backup = true, currentHealthy = false, finalHealthy = false, backupHealthy = false)
+
+    @Test fun successfulUpgradeChecksFinalPathAndPublishesMetadata() =
+        verifyInstallTransaction(backup = false, currentHealthy = true, finalHealthy = true)
+
+    @Test fun successfulUpgradeDiscardsPrivateRecoveryCopyAfterTransientProbeFailure() =
+        verifyInstallTransaction(backup = false, currentHealthy = false, finalHealthy = true)
+
+    private fun verifyInstallTransaction(
+        backup: Boolean, currentHealthy: Boolean, finalHealthy: Boolean, backupHealthy: Boolean = true,
+    ) = runBlocking {
+        val root = Files.createTempDirectory("agy-swap").toFile()
+        try {
+            val paths = RuntimePaths.fromAppDataDir(root, "/lib/arm64")
+            val store = InMemoryRuntimeSecretStore()
+            fun elf(version: String) = buildSyntheticElf64(
+                ElfAlignmentInspector.EM_AARCH64, ElfAlignmentInspector.PAGE_SIZE_16KB, version,
+            )
+            val old = elf("1.0.1")
+            val next = elf("1.0.2")
+            var failOldOnce = false
+            var finalChecks = 0
+            var sawPrivateCopy = false
+            fun privateCopies() = paths.tmpStagingDir.listFiles().orEmpty().filter { it.name.startsWith("agy-pre-swap-") }
+            fun assertPrivateExecutable(file: File) {
+                assertTrue(file.canExecute())
+                if ("posix" in file.toPath().fileSystem.supportedFileAttributeViews()) {
+                    assertEquals("rwx------", java.nio.file.attribute.PosixFilePermissions.toString(
+                        Files.getPosixFilePermissions(file.toPath()),
+                    ))
+                }
+            }
+            val manager = AgyBinaryManager(paths, store, kernelPageSizeProvider = { 4096L }, smokeTester = { file, _ ->
+                val bytes = file.readBytes()
+                if (!backupHealthy && file.name.startsWith("agy.restore.")) {
+                    return@AgyBinaryManager AgyBinaryManager.SmokeTestOutcome(false)
+                }
+                if (file == paths.agyBinary && bytes.contentEquals(old) && failOldOnce) {
+                    failOldOnce = false
+                    throw IOException("transient old binary probe failure")
+                }
+                val finalProbe = file == paths.agyBinary && bytes.contentEquals(next)
+                if (finalProbe) {
+                    finalChecks++
+                    privateCopies().singleOrNull()?.let {
+                        assertPrivateExecutable(it)
+                        sawPrivateCopy = it.readBytes().contentEquals(old)
+                    }
+                }
+                AgyBinaryManager.SmokeTestOutcome(!finalProbe || finalHealthy, String(bytes, bytes.size - 5, 5, Charsets.US_ASCII))
+            })
+            suspend fun install(bytes: ByteArray) = manager.installCustomCandidate(
+                manager.prepareCustomImportCandidate({ ByteArrayInputStream(bytes) }, "test"), true,
+            )
+            val originalBackup = if (backup) install(elf("1.0.0")).metadata else null
+            val before = install(old).metadata
+            assertEquals(originalBackup, manager.backupMetadata())
+            failOldOnce = !currentHealthy
+            val result = runCatching { install(next) }
+            assertEquals(1, finalChecks)
+            assertEquals(!currentHealthy, sawPrivateCopy)
+            assertTrue(privateCopies().isEmpty())
+            if (finalHealthy) {
+                assertEquals(currentHealthy, result.getOrThrow().backedUpPreviousBinary)
+                assertEquals("1.0.2", manager.activeMetadata()?.version)
+                assertEquals(shaHex(next, "SHA-256"), manager.activeMetadata()?.sha256)
+            } else {
+                val failure = result.exceptionOrNull() as BinaryValidationException
+                assertEquals(AgyBinaryManager.ValidationStep.ATOMIC_SWAP, failure.step)
+                assertTrue(failure.rolledBackToBackup)
+                assertEquals(if (backupHealthy) originalBackup ?: before else before, manager.activeMetadata())
+            }
+            assertEquals(manager.activeMetadata()!!.sha256, shaHex(paths.agyBinary.readBytes(), "SHA-256"))
+            assertPrivateExecutable(paths.agyBinary)
+            val expectedBackup = if (currentHealthy) before else originalBackup
+            assertEquals(expectedBackup, manager.backupMetadata())
+            assertEquals(expectedBackup != null, manager.canRollback())
+            if (expectedBackup != null) {
+                assertEquals(expectedBackup.sha256, shaHex(paths.agyBackupBinary.readBytes(), "SHA-256"))
+            }
+        } finally {
+            BootstrapInstaller.deleteTreeNoFollow(root)
         }
     }
 
@@ -252,6 +448,15 @@ class Phase2NetworkBinaryAuthTest {
                 assertEquals(AgyBinaryManager.ValidationStep.ELF_STATIC_CHECK, e.step)
             }
             assertTrue(String(paths.agyBinary.readBytes(), StandardCharsets.ISO_8859_1).contains("HEALTHY_V2"))
+
+            val changed = mgr.prepareCustomImportCandidate({ ByteArrayInputStream(brokenHandshakeElf) }, "changed.bin")
+            changed.candidateFile.writeBytes(misaligned4kElf)
+            try {
+                mgr.installCustomCandidate(changed, userExplicitlyAcceptedRisk = true)
+                fail("A replaced candidate must not inherit consent for the original digest")
+            } catch (e: BinaryValidationException) {
+                assertEquals(AgyBinaryManager.ValidationStep.DOWNLOAD_OR_EXTRACT, e.step)
+            }
 
             // 3. Importing 4KB-aligned ELF on 16KB page kernel -> intercepted at ELF_STATIC_CHECK
             val cand4k = mgr.prepareCustomImportCandidate({ ByteArrayInputStream(misaligned4kElf) }, "4k.bin")
@@ -371,8 +576,8 @@ class Phase2NetworkBinaryAuthTest {
         val appRoot = Files.createTempDirectory("agydroid-auth-e2e").toFile()
         val callbackServer = MockWebServer()
         val geminiApiServer = MockWebServer()
-        callbackServer.start()
-        geminiApiServer.start()
+        callbackServer.start(java.net.InetAddress.getByName("127.0.0.1"), 0)
+        geminiApiServer.start(java.net.InetAddress.getByName("127.0.0.1"), 0)
 
         try {
             val paths = RuntimePaths.fromAppDataDir(appRoot, "/lib/arm64")
@@ -543,7 +748,7 @@ class Phase2NetworkBinaryAuthTest {
                 apiMgr.configureGeminiApiKey(
                     rawApiKey = "AIzaSyInvalidKey1234567890",
                     verifyConnectivity = true,
-                    validationEndpointUrl = geminiApiServer.url("/v1beta/models").toString(),
+                    validationEndpointUrl = loopbackMockUrl(geminiApiServer, "/v1beta/models"),
                 )
                 fail("Expected ApiKeyValidationException on HTTP 401")
             } catch (_: ApiKeyValidationException) {
@@ -554,7 +759,7 @@ class Phase2NetworkBinaryAuthTest {
             val keyStatus = apiMgr.configureGeminiApiKey(
                 rawApiKey = "AIzaSyValidTestKey1234567890",
                 verifyConnectivity = true,
-                validationEndpointUrl = geminiApiServer.url("/v1beta/models").toString(),
+                validationEndpointUrl = loopbackMockUrl(geminiApiServer, "/v1beta/models"),
             )
             val recordedKeyReq = geminiApiServer.takeRequest() // 401 req
             val recordedKeyReq2 = geminiApiServer.takeRequest() // 200 req

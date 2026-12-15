@@ -20,12 +20,20 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.charset.StandardCharsets
+
+/**
+ * Thrown when a concurrent prompt submission arrives while an earlier prompt already holds
+ * single-flight prompt ownership (including during slow `proot` / ACP connection setup).
+ */
+class PromptTurnBusyException(message: String) : IllegalStateException(message)
 
 /**
  * Application/Service-scoped supervisor managing the persistent `agy acp --stdio` process group,
@@ -40,7 +48,8 @@ class AcpSessionController(
     private val refreshDnsHook: () -> Unit = {},
     private val mountSdcardProvider: () -> Boolean = { false },
     private val workspaceDirProvider: () -> File = { paths.defaultWorkspaceDir },
-    private val mcpEndpointsProvider: () -> List<McpHttpServerEndpoint> = { emptyList() },
+    private val mcpEndpointsProvider: suspend () -> List<McpHttpServerEndpoint> = { emptyList() },
+    private val onSessionStoppedHook: () -> Unit = {},
     private val sessionEnvResolver: () -> AgyAuthManager.EffectiveModelSessionEnv = {
         val effort = ReasoningEffortLevel.fromCliValue(secretStore.selectedEffortLevel).cliValue.takeIf { it.isNotBlank() }
         val apiKey = if (secretStore.preferredAuthMode == AgyAuthManager.AuthMode.GEMINI_API_KEY) {
@@ -66,6 +75,8 @@ class AcpSessionController(
     },
     private val reconnectDelayMs: Long = 1_200L,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val onTurnLeaseAcquireHook: (() -> Long)? = null,
+    private val onTurnLeaseReleaseHook: ((Long) -> Unit)? = null,
 ) : AgyAuthManager.PersistentAcpSessionController {
 
     interface ForegroundServiceBridge {
@@ -81,6 +92,15 @@ class AcpSessionController(
     private val lifecycleMutex = Mutex()
     private val lifecycleEpoch = AtomicLong(0L)
 
+    private val promptOwnershipLock = Any()
+    private val promptOwnerSeq = AtomicLong(0L)
+    private var activePromptOwnerToken: Long = 0L
+    private var emergencyStopsInProgress = 0
+    private var activePromptExecutionJob: Job? = null
+    private var promptRpcDispatchedForOwner: Long = 0L
+    private var turnOpenedForOwnerToken: Long = 0L
+    private var hostLeaseIdForOwnerToken: Long? = null
+
     @Volatile
     private var pendingReconnectJob: Job? = null
 
@@ -91,6 +111,11 @@ class AcpSessionController(
     private var activeClient: AcpClient? = null
 
     init {
+        repository.onTurnOwnerEnded = { endedOwner ->
+            if (endedOwner != null) {
+                closeHostTurnForOwner(endedOwner)
+            }
+        }
         repository.onActiveTurnStateChanged = { isActive ->
             updateStreamingLockFile(isActive)
             if (isActive) {
@@ -101,26 +126,107 @@ class AcpSessionController(
         }
     }
 
+    private fun tryClaimPromptOwnership(): Long? = synchronized(promptOwnershipLock) {
+        if (activePromptOwnerToken != 0L || emergencyStopsInProgress != 0) {
+            return@synchronized null
+        }
+        val next = promptOwnerSeq.incrementAndGet()
+        activePromptOwnerToken = next
+        activePromptExecutionJob = null
+        promptRpcDispatchedForOwner = 0L
+        repository.markPromptTurnClaimed(next)
+        next
+    }
+
+    private fun isPromptOwnedBy(ownerToken: Long): Boolean = synchronized(promptOwnershipLock) {
+        activePromptOwnerToken == ownerToken
+    }
+
+    @Volatile
+    internal var onBeforeOpenHostTurnHook: ((Long) -> Unit)? = null
+
+    private fun openHostTurnForOwner(ownerToken: Long): Boolean {
+        onBeforeOpenHostTurnHook?.invoke(ownerToken)
+        synchronized(promptOwnershipLock) {
+            if (activePromptOwnerToken != ownerToken) {
+                return false
+            }
+            if (turnOpenedForOwnerToken == ownerToken) {
+                return true
+            }
+            turnOpenedForOwnerToken = ownerToken
+            hostLeaseIdForOwnerToken = onTurnLeaseAcquireHook?.invoke()
+            return true
+        }
+    }
+
+    private fun closeHostTurnForOwner(ownerToken: Long) {
+        if (ownerToken <= 0L) return
+        synchronized(promptOwnershipLock) {
+            if (turnOpenedForOwnerToken != ownerToken) {
+                return
+            }
+            turnOpenedForOwnerToken = 0L
+            val leaseId = hostLeaseIdForOwnerToken
+            hostLeaseIdForOwnerToken = null
+            if (leaseId != null) onTurnLeaseReleaseHook?.invoke(leaseId)
+        }
+    }
+
+    private fun releasePromptOwnershipAndTurn(ownerToken: Long) {
+        closeHostTurnForOwner(ownerToken)
+        synchronized(promptOwnershipLock) {
+            if (activePromptOwnerToken == ownerToken) {
+                activePromptOwnerToken = 0L
+                activePromptExecutionJob = null
+                promptRpcDispatchedForOwner = 0L
+            }
+        }
+    }
+
+    private fun forceEvictActivePromptOwnerOnStop(reason: String) {
+        var evictedOwner = 0L
+        var jobToCancel: Job? = null
+        synchronized(promptOwnershipLock) {
+            evictedOwner = activePromptOwnerToken
+            jobToCancel = activePromptExecutionJob
+            activePromptOwnerToken = 0L
+            activePromptExecutionJob = null
+            promptRpcDispatchedForOwner = 0L
+        }
+        if (evictedOwner != 0L) {
+            closeHostTurnForOwner(evictedOwner)
+        }
+        jobToCancel?.cancel(CancellationException(reason))
+    }
+
     override suspend fun stopActivePersistentSession() {
-        stopSessionAndProcessGroup(reason = "正在切换账号或执行认证，已安全关闭常驻 ACP 会话")
+        stopSessionAndProcessGroup(reason = "账号配置已变更", forgetSession = true)
     }
 
     suspend fun stopSessionAndProcessGroup(
         reason: String = "常驻 ACP 会话已停止",
         stopForegroundService: Boolean = true,
+        forceBeforeClose: Boolean = false,
+        forgetSession: Boolean = false,
     ) {
         // Advance lifecycle generation immediately so any racing disconnect listener or waking reconnect job is invalidated
         lifecycleEpoch.incrementAndGet()
+        if (forceBeforeClose) managedProcessGroup?.terminateProcessGroup(gracePeriodMs = 0)
+        forceEvictActivePromptOwnerOnStop(reason)
         lifecycleMutex.withLock {
             val reconnectJob = pendingReconnectJob
             pendingReconnectJob = null
             reconnectJob?.cancel()
             stopInternalLocked()
+            onSessionStoppedHook()
             updateStreamingLockFile(false)
+            if (forgetSession) repository.forgetSession()
             repository.updateConnectionStatus(
                 state = SessionRepository.ConnectionState.DISCONNECTED,
                 message = reason,
                 canRollbackBinary = binaryManager.canRollback(),
+                resetTurnIdle = true,
             )
             if (stopForegroundService) {
                 foregroundBridge?.onSessionStopped()
@@ -146,6 +252,9 @@ class AcpSessionController(
     suspend fun startNewSession(
         workspaceDir: File = workspaceDirProvider(),
     ): Result<String> = lifecycleMutex.withLock {
+        if (repository.currentSnapshot().turnPhase != SessionRepository.TurnPhase.IDLE) {
+            return@withLock Result.failure(PromptTurnBusyException("请先结束当前提问"))
+        }
         val connRes = ensureClientInitializedLocked(workspaceDir)
         if (connRes.isFailure) return@withLock Result.failure(connRes.exceptionOrNull()!!)
 
@@ -171,12 +280,16 @@ class AcpSessionController(
         sessionId: String,
         workspaceDir: File = workspaceDirProvider(),
     ): Result<Unit> = lifecycleMutex.withLock {
+        if (repository.currentSnapshot().turnPhase != SessionRepository.TurnPhase.IDLE) {
+            return@withLock Result.failure(PromptTurnBusyException("请先结束当前提问"))
+        }
         val connRes = ensureClientInitializedLocked(workspaceDir)
         if (connRes.isFailure) return@withLock Result.failure(connRes.exceptionOrNull()!!)
 
         val client = activeClient ?: return@withLock Result.failure(IllegalStateException("ACP 客户端未就绪"))
+        val previous = repository.currentSnapshot()
         runCatching {
-            val matchedTitle = repository.currentSnapshot().availableSessions
+            val matchedTitle = previous.availableSessions
                 .firstOrNull { it.sessionId == sessionId }?.title
             repository.onSessionActivated(
                 sessionId = sessionId,
@@ -189,10 +302,13 @@ class AcpSessionController(
                 cwd = workspaceDir.path,
                 mcpServers = mcpEndpointsProvider(),
             )
+            repository.finishHistoryReplay()
             if (loadedOptions.isNotEmpty()) {
                 repository.updateSessionConfigOptions(loadedOptions)
             }
             applySavedPreferencesToSessionQuietlyLocked(client, sessionId)
+        }.onFailure {
+            repository.restoreSessionAfterFailedLoad(previous)
         }
     }
 
@@ -203,25 +319,45 @@ class AcpSessionController(
         if (connRes.isFailure) return@withLock Result.failure(connRes.exceptionOrNull()!!)
         val client = activeClient ?: return@withLock Result.failure(IllegalStateException("ACP 客户端未就绪"))
         runCatching {
-            refreshSessionsQuietlyLocked(client, workspaceDir)
+            repository.updateAvailableSessions(client.listSessions(cwd = workspaceDir.path).sessions)
         }
     }
 
     /**
      * Submits a prompt turn asynchronously on the controller's persistent service/application
-     * [scope] so navigating between tabs (`Chat` / `Terminal` / `Settings`) or locking the screen
-     * never cancels an in-flight `session/prompt` turn.
+     * [scope], claiming single-flight prompt ownership synchronously before launching so UI
+     * transitions out of `IDLE` immediately and concurrent submissions are deterministically rejected.
      */
     fun submitPrompt(
         text: String,
         images: List<SessionRepository.ImageAttachmentPreview> = emptyList(),
         workspaceDir: File = workspaceDirProvider(),
         onError: ((Throwable) -> Unit)? = null,
-    ) {
-        scope.launch {
-            sendPrompt(text = text, images = images, workspaceDir = workspaceDir)
-                .onFailure { err -> onError?.invoke(err) }
+    ): Boolean {
+        val cleanText = text.trim()
+        if (cleanText.isEmpty() && images.isEmpty()) {
+            onError?.invoke(IllegalArgumentException("请输入提问内容或添加图片"))
+            return false
         }
+        val ownerToken = tryClaimPromptOwnership()
+        if (ownerToken == null) {
+            onError?.invoke(PromptTurnBusyException("当前已有提问正在连接或执行中，请等待本轮结束或停止后再发送"))
+            return false
+        }
+        val launchedJob = scope.launch {
+            executeOwnedPrompt(
+                ownerToken = ownerToken,
+                cleanText = cleanText,
+                images = images,
+                workspaceDir = workspaceDir,
+            ).onFailure { err -> onError?.invoke(err) }
+        }
+        synchronized(promptOwnershipLock) {
+            if (activePromptOwnerToken == ownerToken && activePromptExecutionJob == null) {
+                activePromptExecutionJob = launchedJob
+            }
+        }
+        return true
     }
 
     suspend fun sendPrompt(
@@ -233,53 +369,135 @@ class AcpSessionController(
         if (cleanText.isEmpty() && images.isEmpty()) {
             return Result.failure(IllegalArgumentException("请输入提问内容或添加图片"))
         }
+        val ownerToken = tryClaimPromptOwnership()
+            ?: return Result.failure(PromptTurnBusyException("当前已有提问正在连接或执行中，拒绝并发提问"))
+        return executeOwnedPrompt(
+            ownerToken = ownerToken,
+            cleanText = cleanText,
+            images = images,
+            workspaceDir = workspaceDir,
+        )
+    }
 
-        val sessionIdResult = ensureConnectedAndSessionReady(workspaceDir)
-        val sessionId = sessionIdResult.getOrElse { return Result.failure(it) }
-        val client = activeClient ?: return Result.failure(IllegalStateException("ACP 会话未连接"))
-
-        val blocks = buildList {
-            for (img in images) {
-                add(ContentBlock.image(base64Data = img.base64Data, mimeType = img.mimeType))
+    private suspend fun executeOwnedPrompt(
+        ownerToken: Long,
+        cleanText: String,
+        images: List<SessionRepository.ImageAttachmentPreview>,
+        workspaceDir: File,
+    ): Result<SessionPromptResult> {
+        val myJob = currentCoroutineContext()[Job]
+        synchronized(promptOwnershipLock) {
+            if (activePromptOwnerToken != ownerToken) {
+                repository.abortClaimedPromptBeforeStart(ownerToken)
+                return Result.failure(CancellationException("提问在启动前已被取消"))
             }
-            if (cleanText.isNotEmpty()) {
-                add(ContentBlock.text(cleanText))
-            }
+            activePromptExecutionJob = myJob
         }
 
-        repository.beginUserPromptTurn(text = cleanText, images = images)
+        var sessionIdForErrorNotice: String? = null
         return try {
+            val sessionIdResult = ensureConnectedAndSessionReady(workspaceDir)
+            val sessionId = sessionIdResult.getOrElse { err ->
+                repository.abortClaimedPromptBeforeStart(ownerToken)
+                return Result.failure(err)
+            }
+            sessionIdForErrorNotice = sessionId
+            val client = activeClient
+            if (client == null) {
+                repository.abortClaimedPromptBeforeStart(ownerToken)
+                return Result.failure(IllegalStateException("ACP 会话未连接"))
+            }
+            if (!isPromptOwnedBy(ownerToken)) {
+                repository.abortClaimedPromptBeforeStart(ownerToken)
+                return Result.failure(CancellationException("提问在连接完成前已被取消"))
+            }
+
+            val blocks = buildList {
+                for (img in images) {
+                    add(ContentBlock.image(base64Data = img.base64Data, mimeType = img.mimeType))
+                }
+                if (cleanText.isNotEmpty()) {
+                    add(ContentBlock.text(cleanText))
+                }
+            }
+
+            if (!openHostTurnForOwner(ownerToken)) {
+                repository.abortClaimedPromptBeforeStart(ownerToken)
+                return Result.failure(CancellationException("提问轮次在开启前已取消"))
+            }
+            synchronized(promptOwnershipLock) {
+                if (activePromptOwnerToken != ownerToken ||
+                    !repository.beginUserPromptTurn(cleanText, images, ownerToken)
+                ) {
+                    return Result.failure(CancellationException("提问已取消"))
+                }
+                promptRpcDispatchedForOwner = ownerToken
+            }
+
             val promptResult = client.prompt(sessionId = sessionId, contentBlocks = blocks)
-            circuitBreaker.reset()
-            repository.completePromptTurn(promptResult.stopReason)
+            if (isPromptOwnedBy(ownerToken)) {
+                circuitBreaker.reset()
+            }
+            repository.completePromptTurn(promptResult.stopReason, ownerToken = ownerToken)
             Result.success(promptResult)
         } catch (err: Throwable) {
-            // If unexpected process crash already transitioned state via disconnectListener, avoid overwriting banner.
-            // If transport closed before disconnectListener ran, still enforce `[已中断 - 工具执行结果待确认]` semantics!
-            if (repository.currentSnapshot().turnPhase != SessionRepository.TurnPhase.IDLE) {
-                if (err is TransportClosedException || client.connection.hasDisconnectedUnexpectedly) {
-                    repository.handleUnexpectedProcessExit(
-                        circuitTripped = circuitBreaker.isOpen,
-                        diagnosticMessage = "ACP 进程传输流意外断开：${SensitiveLogSanitizer.redact(err.message ?: "EOF")}",
-                        canRollbackBinary = binaryManager.canRollback(),
-                    )
+            // Only mutate repository if THIS owner still owns the active repository turn slot!
+            if (repository.isActiveTurnOwnedBy(ownerToken)) {
+                if (!repository.hasAppendedUserMessageForOwner(ownerToken)) {
+                    repository.abortClaimedPromptBeforeStart(ownerToken)
                 } else {
-                    repository.completePromptTurn("error")
-                    repository.applySessionUpdate(
-                        io.evanescia.agydroid.core.acp.protocol.ParsedSessionUpdate.NoticeEmitted(
-                            sessionId = sessionId,
-                            severity = "error",
-                            title = "请求执行中断",
-                            description = SensitiveLogSanitizer.redact(err.message ?: err::class.simpleName.orEmpty()),
-                        ),
-                    )
+                    val liveClient = activeClient
+                    if (err is TransportClosedException || liveClient?.connection?.hasDisconnectedUnexpectedly == true) {
+                        repository.handleUnexpectedProcessExit(
+                            circuitTripped = circuitBreaker.isOpen,
+                            diagnosticMessage = "ACP 进程传输流意外断开：${SensitiveLogSanitizer.redact(err.message ?: "EOF")}",
+                            canRollbackBinary = binaryManager.canRollback(),
+                        )
+                    } else {
+                        val completed = repository.completePromptTurn("error", ownerToken = ownerToken)
+                        val sid = sessionIdForErrorNotice
+                        if (completed && !sid.isNullOrBlank()) {
+                            repository.applySessionUpdate(
+                                io.evanescia.agydroid.core.acp.protocol.ParsedSessionUpdate.NoticeEmitted(
+                                    sessionId = sid,
+                                    severity = "error",
+                                    title = "请求执行中断",
+                                    description = SensitiveLogSanitizer.redact(err.message ?: err::class.simpleName.orEmpty()),
+                                ),
+                            )
+                        }
+                    }
                 }
             }
             Result.failure(err)
+        } finally {
+            releasePromptOwnershipAndTurn(ownerToken)
         }
     }
 
     fun cancelActiveTurn() {
+        var ownerToCancel = 0L
+        var cancelBeforePromptRpc = false
+        var connectJobToCancel: Job? = null
+        synchronized(promptOwnershipLock) {
+            ownerToCancel = activePromptOwnerToken
+            if (ownerToCancel != 0L && promptRpcDispatchedForOwner != ownerToCancel) {
+                cancelBeforePromptRpc = true
+                connectJobToCancel = activePromptExecutionJob
+                activePromptOwnerToken = 0L
+                activePromptExecutionJob = null
+            }
+        }
+        if (ownerToCancel != 0L) {
+            closeHostTurnForOwner(ownerToCancel)
+        }
+        if (cancelBeforePromptRpc) {
+            if (ownerToCancel != 0L) {
+                repository.abortClaimedPromptBeforeStart(ownerToCancel)
+            }
+            connectJobToCancel?.cancel(CancellationException("用户在连接阶段取消了当前提问"))
+            return
+        }
         val snap = repository.currentSnapshot()
         val sessionId = snap.activeSessionId ?: return
         repository.markTurnCancelledPreemptively()
@@ -292,16 +510,64 @@ class AcpSessionController(
     /**
      * Cooperative cancel followed by hard `-pgid` process-group termination if still running after [timeoutMs].
      */
-    suspend fun emergencyStopTurnAndProcess(timeoutMs: Long = 2_000L) {
-        cancelActiveTurn()
-        val start = System.currentTimeMillis()
-        while (System.currentTimeMillis() - start < timeoutMs) {
-            if (repository.currentSnapshot().turnPhase == SessionRepository.TurnPhase.IDLE) {
-                break
-            }
-            delay(100L)
+    suspend fun emergencyStopTurnAndProcess(timeoutMs: Long = 2_000L,
+        stopProcessAfterCooperativeCancel: Boolean = false): AcpStopOutcome {
+        synchronized(promptOwnershipLock) { emergencyStopsInProgress++ }
+        return try {
+            cancelOrTerminate(timeoutMs, stopProcessAfterCooperativeCancel)
+        } finally {
+            synchronized(promptOwnershipLock) { emergencyStopsInProgress-- }
         }
-        stopSessionAndProcessGroup(reason = "已执行紧急停止并回收 ACP 进程组")
+    }
+
+    private suspend fun cancelOrTerminate(timeoutMs: Long, stopProcessAfterCooperativeCancel: Boolean): AcpStopOutcome {
+        val epoch = lifecycleEpoch.get()
+        val group = managedProcessGroup
+        val dispatched = synchronized(promptOwnershipLock) { promptRpcDispatchedForOwner != 0L }
+        if (repository.currentSnapshot().turnPhase == SessionRepository.TurnPhase.IDLE &&
+            synchronized(promptOwnershipLock) { activePromptOwnerToken == 0L }) {
+            if (stopProcessAfterCooperativeCancel) stopSessionAndProcessGroup()
+            return AcpStopOutcome.NO_ACTIVE_TURN
+        }
+        cancelActiveTurn()
+        val idle = withTimeoutOrNull(timeoutMs) {
+            repository.uiState.first { it.turnPhase == SessionRepository.TurnPhase.IDLE }
+        }
+        if (idle != null && (!dispatched || idle.lastStopReason == "cancelled")) {
+            if (stopProcessAfterCooperativeCancel) stopSessionAndProcessGroup()
+            return if (dispatched) AcpStopOutcome.COOPERATIVE_CANCELLED else AcpStopOutcome.NO_ACTIVE_TURN
+        }
+        // A concurrent logout or manual stop owns the next lifecycle. Never restart over it.
+        if (lifecycleEpoch.get() != epoch || managedProcessGroup !== group) return AcpStopOutcome.NO_ACTIVE_TURN
+        stopSessionAndProcessGroup(reason = "已执行紧急停止并回收 ACP 进程组", forceBeforeClose = true)
+        if (!stopProcessAfterCooperativeCancel && group != null && !group.isAlive()) {
+            restartIdleAfterEmergencyStop(epoch + 1)
+        }
+        return if (idle == null) AcpStopOutcome.HARD_KILLED_TIMEOUT else AcpStopOutcome.HARD_KILLED_UNCONFIRMED
+    }
+
+    private fun restartIdleAfterEmergencyStop(expectedEpoch: Long) {
+        scope.launch(Dispatchers.IO) {
+            lifecycleMutex.withLock {
+                if (lifecycleEpoch.get() != expectedEpoch || managedProcessGroup != null || circuitBreaker.isOpen ||
+                    synchronized(promptOwnershipLock) { activePromptOwnerToken != 0L }
+                ) return@withLock
+                runCatching {
+                    if (!binaryManager.isInstalled() || primaryAbiProvider() != "arm64-v8a") return@withLock
+                    val workspace = workspaceDirProvider()
+                    // Keep the visible transcript, but do not resume the interrupted session or open
+                    // an MCP lease. A new user prompt will create the next session with fresh endpoints.
+                    repository.onSessionActivated("", workspace.path, clearTimeline = false)
+                    ensureClientInitializedLocked(workspace).getOrThrow()
+                }.onFailure {
+                    stopInternalLocked()
+                    repository.updateConnectionStatus(
+                        state = SessionRepository.ConnectionState.DISCONNECTED,
+                        message = "急停后未能重新连接 ACP，请手动重连。",
+                    )
+                }
+            }
+        }
     }
 
     suspend fun manualReconnect(
@@ -567,10 +833,15 @@ class AcpSessionController(
             val initializedAndManaged = AtomicBoolean(false)
             val rpc = JsonRpcConnection()
             rpc.notificationListener = JsonRpcConnection.NotificationListener { method, params ->
-                repository.onRawNotification(method, params)
+                if (lifecycleEpoch.get() == boundEpoch) {
+                    repository.onRawNotification(method, params)
+                }
             }
             rpc.permissionRequestHandler = JsonRpcConnection.PermissionRequestHandler { reqId, permParams ->
-                foregroundBridge?.onTurnActive("等待您确认工具调用权限：${permParams.toolCall.title ?: permParams.toolCall.toolCallId}")
+                if (lifecycleEpoch.get() != boundEpoch) {
+                    return@PermissionRequestHandler io.evanescia.agydroid.core.acp.protocol.RequestPermissionResult.cancelled()
+                }
+                foregroundBridge?.onTurnActive("等待您确认工具调用权限")
                 repository.awaitUserPermissionDecision(reqId, permParams)
             }
             rpc.disconnectListener = JsonRpcConnection.DisconnectListener { unexpected, cause, stderrTail ->
@@ -618,7 +889,8 @@ class AcpSessionController(
             // If reconnecting with an existing activeSessionId, restore session context without replaying user prompt!
             val prevSessionId = repository.currentSnapshot().activeSessionId
             if (!prevSessionId.isNullOrBlank()) {
-                val preservedInterruptBanners = repository.currentSnapshot().timeline
+                val beforeReconnect = repository.currentSnapshot()
+                val preservedInterruptBanners = beforeReconnect.timeline
                     .filterIsInstance<SessionRepository.TimelineEntry.SystemBanner>()
                     .filter { it.text.contains(SessionRepository.INTERRUPTED_CONFIRMATION_MARKER) }
 
@@ -644,13 +916,17 @@ class AcpSessionController(
                             cwd = workspaceDir.path,
                             mcpServers = mcpEndpointsProvider(),
                         )
+                        repository.finishHistoryReplay()
                         if (loadedOpts.isNotEmpty()) {
                             repository.updateSessionConfigOptions(loadedOpts)
                         }
                         applySavedPreferencesToSessionQuietlyLocked(client, prevSessionId)
+                    } else {
+                        repository.onSessionActivated("", workspaceDir.path, clearTimeline = false)
                     }
                 }.onFailure {
-                    // Previous session could not be resumed/loaded; clear ID so next prompt creates a fresh one cleanly
+                    if (it is CancellationException) throw it
+                    repository.restoreSessionAfterFailedLoad(beforeReconnect)
                     repository.onSessionActivated(
                         sessionId = "",
                         workspacePath = workspaceDir.path,

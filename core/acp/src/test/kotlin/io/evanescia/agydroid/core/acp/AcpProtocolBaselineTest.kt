@@ -15,7 +15,7 @@ import java.io.ByteArrayInputStream
 
 class AcpProtocolBaselineTest {
     @Test
-    fun `decodes agy 1_5_17 initialize payload with unknown future fields`() {
+    fun `decodes synthetic agy 1_5_17 baseline with unknown future fields`() {
         val rawResult = """
             {
               "protocolVersion": 1,

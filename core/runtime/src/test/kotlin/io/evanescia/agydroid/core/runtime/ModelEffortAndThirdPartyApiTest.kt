@@ -29,6 +29,16 @@ class ModelEffortAndThirdPartyApiTest {
 
     private val json = Json { ignoreUnknownKeys = true }
 
+    @Test
+    fun `bridge rejects invalid or overflowing chunk lengths before allocation`() {
+        val chunked = mapOf("transfer-encoding" to "chunked")
+        fun decode(body: String) = ThirdPartyOpenAiBridgeServer.readHttpBody(body.byteInputStream().buffered(), chunked)
+        assertEquals("a", decode("1\r\na\r\n0\r\n\r\n").decodeToString())
+        for (body in listOf("-1\r\n", "1\r\na\r\n7fffffff\r\n", "1\r\naX\r\n0\r\n")) {
+            org.junit.Assert.assertThrows(java.io.IOException::class.java) { decode(body) }
+        }
+    }
+
     private fun locateRepoRoot(): File {
         var dir = File(System.getProperty("user.dir") ?: ".").canonicalFile
         repeat(6) {
@@ -43,11 +53,11 @@ class ModelEffortAndThirdPartyApiTest {
     @Test
     fun `local OpenAI bridge translates Gemini stream thoughts tools and retries on unsupported reasoning_effort`() = runTest {
         val mockUpstream = MockWebServer()
-        mockUpstream.start()
+        mockUpstream.start(java.net.InetAddress.getByName("127.0.0.1"), 0)
         val bridge = ThirdPartyOpenAiBridgeServer()
 
         try {
-            val baseUrl = mockUpstream.url("/v1").toString().trimEnd('/')
+            val baseUrl = "http://127.0.0.1:${mockUpstream.port}/v1"
             var activeCfg = ThirdPartyApiConfig(
                 presetId = "DEEPSEEK",
                 protocol = ThirdPartyProtocol.OPENAI_COMPATIBLE,

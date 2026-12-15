@@ -86,7 +86,6 @@ class SessionRepository(
             val text: String,
             val thoughtText: String = "",
             val isStreaming: Boolean = false,
-            val interruptedNotice: String? = null,
         ) : TimelineEntry
 
         data class ToolCallCard(
@@ -171,15 +170,34 @@ class SessionRepository(
     private var pendingThrottleJob: Job? = null
     private var lastUiEmitEpochMs: Long = 0L
     private var entrySeq: Long = 1L
-    private var crashedSinceLastTurnStart: Boolean = false
+    private var acceptingPermissions: Boolean = false
+    private var permissionTurn = 0L
+    private var activeTurnOwnerToken: Long? = null
+    private var userMessageAppendedForActiveOwner: Boolean = false
 
-    private val pendingPermissionDecisions =
-        HashMap<String, CompletableDeferred<RequestPermissionResult>>()
+    private data class Approval(
+        val prompt: PendingPermissionPrompt,
+        val decision: CompletableDeferred<RequestPermissionResult>,
+    )
+
+    private val approvals = linkedMapOf<String, Approval>()
+    private var approvalSeq = 0L
 
     @Volatile
     var onActiveTurnStateChanged: ((Boolean) -> Unit)? = null
 
+    @Volatile
+    var onTurnOwnerEnded: ((Long?) -> Unit)? = null
+
     fun currentSnapshot(): ChatSessionState = synchronized(stateLock) { authoritativeState }
+
+    fun isActiveTurnOwnedBy(ownerToken: Long): Boolean = synchronized(stateLock) {
+        activeTurnOwnerToken == ownerToken
+    }
+
+    fun hasAppendedUserMessageForOwner(ownerToken: Long): Boolean = synchronized(stateLock) {
+        activeTurnOwnerToken == ownerToken && userMessageAppendedForActiveOwner
+    }
 
     fun onProcessUnexpectedExit(phaseAtExit: TurnPhase): CrashRecoveryDecision =
         when (phaseAtExit) {
@@ -198,13 +216,31 @@ class SessionRepository(
     fun updateConnectionStatus(
         state: ConnectionState,
         message: String,
-        canRollbackBinary: Boolean = authoritativeState.canRollbackBinary,
-    ) = mutateAndPublish(immediate = true) { cur ->
-        cur.copy(
-            connectionState = state,
-            connectionMessage = message,
-            canRollbackBinary = canRollbackBinary,
-        )
+        canRollbackBinary: Boolean = currentSnapshot().canRollbackBinary,
+        resetTurnIdle: Boolean = false,
+    ) {
+        var endedOwner: Long? = null
+        var hadActiveTurn = false
+        mutateAndPublish(immediate = true) { cur ->
+            if (resetTurnIdle) {
+                cancelAllPendingPermissionPrompts()
+                hadActiveTurn = cur.turnPhase != TurnPhase.IDLE || activeTurnOwnerToken != null
+                endedOwner = activeTurnOwnerToken
+                activeTurnOwnerToken = null
+                userMessageAppendedForActiveOwner = false
+            }
+            cur.copy(
+                connectionState = state,
+                connectionMessage = message,
+                canRollbackBinary = canRollbackBinary,
+                turnPhase = if (resetTurnIdle) TurnPhase.IDLE else cur.turnPhase,
+                pendingPermission = if (resetTurnIdle) null else cur.pendingPermission,
+            )
+        }
+        if (resetTurnIdle && hadActiveTurn) {
+            onTurnOwnerEnded?.invoke(endedOwner)
+            onActiveTurnStateChanged?.invoke(false)
+        }
     }
 
     fun onInitialized(
@@ -229,17 +265,37 @@ class SessionRepository(
         title: String? = null,
         configOptions: List<SessionConfigOption>? = null,
     ) = mutateAndPublish(immediate = true) { cur ->
-        crashedSinceLastTurnStart = false
+        cancelAllPendingPermissionPrompts()
+        val preserveInFlightClaim = activeTurnOwnerToken != null && !userMessageAppendedForActiveOwner
+        if (!preserveInFlightClaim) {
+            activeTurnOwnerToken = null
+            userMessageAppendedForActiveOwner = false
+        }
         cur.copy(
             activeSessionId = sessionId,
             activeSessionTitle = title ?: if (clearTimeline) null else cur.activeSessionTitle,
             workspacePath = workspacePath,
-            sessionConfigOptions = configOptions ?: cur.sessionConfigOptions,
-            turnPhase = TurnPhase.IDLE,
+            sessionConfigOptions = configOptions ?: if (clearTimeline || sessionId.isBlank()) emptyList() else cur.sessionConfigOptions,
+            turnPhase = if (preserveInFlightClaim) TurnPhase.STREAMING else TurnPhase.IDLE,
             timeline = if (clearTimeline) emptyList() else cur.timeline,
             pendingPermission = null,
             lastStopReason = null,
         )
+    }
+
+    fun restoreSessionAfterFailedLoad(previous: ChatSessionState) =
+        mutateAndPublish(immediate = true) { cur ->
+            cur.copy(
+                activeSessionId = previous.activeSessionId,
+                activeSessionTitle = previous.activeSessionTitle,
+                sessionConfigOptions = previous.sessionConfigOptions,
+                workspacePath = previous.workspacePath,
+                timeline = previous.timeline,
+            )
+        }
+
+    fun finishHistoryReplay() = mutateAndPublish(immediate = true) { cur ->
+        cur.copy(timeline = markAllAgentMessagesNotStreaming(cur.timeline))
     }
 
     fun updateSessionConfigOptions(options: List<SessionConfigOption>) =
@@ -251,6 +307,13 @@ class SessionRepository(
         mutateAndPublish(immediate = true) { cur ->
             cur.copy(availableSessions = sessions)
         }
+
+    fun forgetSession() = mutateAndPublish(immediate = true) { cur ->
+        cancelAllPendingPermissionPrompts()
+        activeTurnOwnerToken = null
+        userMessageAppendedForActiveOwner = false
+        ChatSessionState(connectionMessage = cur.connectionMessage, canRollbackBinary = cur.canRollbackBinary)
+    }
 
     fun appendSystemBanner(
         severity: String,
@@ -265,12 +328,58 @@ class SessionRepository(
         )
     }
 
+    /**
+     * Marks a prompt submission as claimed immediately prior to slow process/session connection so
+     * Compose UI transitions out of `TurnPhase.IDLE` right away and blocks duplicate submissions.
+     */
+    fun markPromptTurnClaimed(ownerToken: Long) {
+        mutateAndPublish(immediate = true) { cur ->
+            acceptingPermissions = false
+            activeTurnOwnerToken = ownerToken
+            userMessageAppendedForActiveOwner = false
+            cur.copy(
+                turnPhase = TurnPhase.STREAMING,
+                lastStopReason = null,
+            )
+        }
+    }
+
+    /**
+     * Releases a pre-claimed prompt slot when connection/initialization fails or is cancelled
+     * before [beginUserPromptTurn] runs, without disturbing any newer owner token.
+     */
+    fun abortClaimedPromptBeforeStart(ownerToken: Long): Boolean {
+        var released = false
+        mutateAndPublish(immediate = true) { cur ->
+            if (activeTurnOwnerToken != ownerToken) {
+                cur
+            } else {
+                released = true
+                activeTurnOwnerToken = null
+                userMessageAppendedForActiveOwner = false
+                cur.copy(
+                    turnPhase = TurnPhase.IDLE,
+                    pendingPermission = null,
+                )
+            }
+        }
+        return released
+    }
+
     fun beginUserPromptTurn(
         text: String,
         images: List<ImageAttachmentPreview> = emptyList(),
-    ) {
+        ownerToken: Long? = null,
+    ): Boolean {
+        var accepted = false
         mutateAndPublish(immediate = true) { cur ->
-            crashedSinceLastTurnStart = false
+            if (ownerToken != null && activeTurnOwnerToken != ownerToken) {
+                return@mutateAndPublish cur
+            }
+            accepted = true
+            acceptingPermissions = true
+            permissionTurn++
+            userMessageAppendedForActiveOwner = true
             val closedPrev = markAllAgentMessagesNotStreaming(cur.timeline)
             val userItem = TimelineEntry.UserMessage(
                 entryId = "user-${entrySeq++}",
@@ -285,11 +394,27 @@ class SessionRepository(
                 lastStopReason = null,
             )
         }
-        onActiveTurnStateChanged?.invoke(true)
+        if (accepted) {
+            onActiveTurnStateChanged?.invoke(true)
+        }
+        return accepted
     }
 
-    fun completePromptTurn(stopReason: String) {
+    fun completePromptTurn(
+        stopReason: String,
+        ownerToken: Long? = null,
+    ): Boolean {
+        var completed = false
+        var endedOwner: Long? = null
         mutateAndPublish(immediate = true) { cur ->
+            if (ownerToken != null && activeTurnOwnerToken != ownerToken) {
+                return@mutateAndPublish cur
+            }
+            completed = true
+            cancelAllPendingPermissionPrompts()
+            endedOwner = activeTurnOwnerToken
+            activeTurnOwnerToken = null
+            userMessageAppendedForActiveOwner = false
             val updatedTimeline = cur.timeline.map { item ->
                 when (item) {
                     is TimelineEntry.AgentMessage ->
@@ -310,12 +435,16 @@ class SessionRepository(
                 lastStopReason = stopReason,
             )
         }
-        onActiveTurnStateChanged?.invoke(false)
+        if (completed) {
+            onTurnOwnerEnded?.invoke(endedOwner)
+            onActiveTurnStateChanged?.invoke(false)
+        }
+        return completed
     }
 
     fun markTurnCancelledPreemptively() {
-        cancelAllPendingPermissionPrompts()
         mutateAndPublish(immediate = true) { cur ->
+            cancelAllPendingPermissionPrompts()
             val updated = cur.timeline.map { item ->
                 if (item is TimelineEntry.ToolCallCard && item.status in setOf("pending", "in_progress")) {
                     item.copy(status = "cancelled")
@@ -325,6 +454,7 @@ class SessionRepository(
             }
             cur.copy(
                 timeline = updated,
+                turnPhase = if (cur.turnPhase == TurnPhase.WAITING_APPROVAL) TurnPhase.STREAMING else cur.turnPhase,
                 pendingPermission = null,
             )
         }
@@ -336,13 +466,25 @@ class SessionRepository(
     fun handleUnexpectedProcessExit(
         circuitTripped: Boolean,
         diagnosticMessage: String,
-        canRollbackBinary: Boolean = authoritativeState.canRollbackBinary,
+        canRollbackBinary: Boolean = currentSnapshot().canRollbackBinary,
     ): CrashRecoveryDecision {
-        cancelAllPendingPermissionPrompts()
         lateinit var decision: CrashRecoveryDecision
+        var endedOwner: Long? = null
         mutateAndPublish(immediate = true) { cur ->
-            crashedSinceLastTurnStart = true
-            decision = onProcessUnexpectedExit(cur.turnPhase)
+            cancelAllPendingPermissionPrompts()
+            endedOwner = activeTurnOwnerToken
+            val effectivePhase = if (cur.turnPhase == TurnPhase.STREAMING &&
+                activeTurnOwnerToken != null &&
+                !userMessageAppendedForActiveOwner
+            ) {
+                // Connection/handshake exited before any user prompt or tool started
+                TurnPhase.IDLE
+            } else {
+                cur.turnPhase
+            }
+            activeTurnOwnerToken = null
+            userMessageAppendedForActiveOwner = false
+            decision = onProcessUnexpectedExit(effectivePhase)
             val cleanedTimeline = buildList {
                 for (item in cur.timeline) {
                     when (item) {
@@ -383,6 +525,7 @@ class SessionRepository(
                 canRollbackBinary = canRollbackBinary,
             )
         }
+        onTurnOwnerEnded?.invoke(endedOwner)
         onActiveTurnStateChanged?.invoke(false)
         return decision
     }
@@ -539,13 +682,17 @@ class SessionRepository(
         params: RequestPermissionParams,
         timeoutMs: Long = PERMISSION_TIMEOUT_MS,
     ): RequestPermissionResult {
-        val reqKey = requestId.toString()
+        // A restarted agent may reuse a wire ID. Old UI callbacks must not approve a new request.
+        val (reqKey, turn) = synchronized(stateLock) {
+            if (!acceptingPermissions) return RequestPermissionResult.cancelled()
+            "${++approvalSeq}:$requestId" to permissionTurn
+        }
+        val ids = params.options.map { it.optionId }
+        if (ids.any { it.isBlank() } || ids.size != ids.distinct().size) return RequestPermissionResult.cancelled()
+        val options = params.options.filter { it.kind in KNOWN_PERMISSION_KINDS }
+        if (options.isEmpty()) return RequestPermissionResult.cancelled()
         val deferred = CompletableDeferred<RequestPermissionResult>()
         val now = clockMs()
-
-        synchronized(stateLock) {
-            pendingPermissionDecisions[reqKey] = deferred
-        }
 
         val existingCard = currentSnapshot().timeline
             .filterIsInstance<TimelineEntry.ToolCallCard>()
@@ -565,25 +712,22 @@ class SessionRepository(
             kind = params.toolCall.kind ?: existingCard?.kind ?: "execute",
             locations = params.toolCall.locations.ifEmpty { existingCard?.locations.orEmpty() },
             detailPreview = detailPreview,
-            options = params.options,
+            options = options,
             createdAtEpochMs = now,
             expiresAtEpochMs = now + timeoutMs,
         )
 
-        val phaseBeforeApproval = synchronized(stateLock) {
-            if (crashedSinceLastTurnStart) {
-                pendingPermissionDecisions.remove(reqKey)
-                return RequestPermissionResult.cancelled()
-            }
-            authoritativeState.turnPhase
-        }
         mutateAndPublish(immediate = true) { cur ->
-            if (crashedSinceLastTurnStart) {
+            if (!acceptingPermissions || permissionTurn != turn || cur.turnPhase == TurnPhase.IDLE ||
+                cur.activeSessionId != params.sessionId
+            ) {
+                deferred.complete(RequestPermissionResult.cancelled())
                 cur
             } else {
+                approvals[reqKey] = Approval(promptModel, deferred)
                 cur.copy(
                     turnPhase = TurnPhase.WAITING_APPROVAL,
-                    pendingPermission = promptModel,
+                    pendingPermission = approvals.values.first().prompt,
                 )
             }
         }
@@ -593,56 +737,54 @@ class SessionRepository(
                 deferred.await()
             } ?: RequestPermissionResult.cancelled()
         } finally {
-            synchronized(stateLock) {
-                pendingPermissionDecisions.remove(reqKey)
-            }
             mutateAndPublish(immediate = true) { cur ->
-                val nextPhase = if (cur.turnPhase == TurnPhase.WAITING_APPROVAL) {
-                    if (phaseBeforeApproval == TurnPhase.IDLE) TurnPhase.STREAMING else phaseBeforeApproval
-                } else {
-                    cur.turnPhase
-                }
+                if (approvals.remove(reqKey) == null) return@mutateAndPublish cur
+                val next = approvals.values.firstOrNull()?.prompt
                 cur.copy(
-                    turnPhase = nextPhase,
-                    pendingPermission = cur.pendingPermission?.takeIf { it.requestKey != reqKey },
+                    turnPhase = if (next == null) TurnPhase.STREAMING else TurnPhase.WAITING_APPROVAL,
+                    pendingPermission = next,
                 )
             }
         }
     }
 
-    fun submitPermissionOption(requestKey: String, optionId: String): Boolean {
-        val deferred = synchronized(stateLock) { pendingPermissionDecisions.remove(requestKey) } ?: return false
-        return deferred.complete(RequestPermissionResult.selected(optionId))
-    }
+    fun submitPermissionOption(requestKey: String, optionId: String): Boolean =
+        synchronized(stateLock) {
+            val approval = approvals[requestKey] ?: return false
+            if (authoritativeState.pendingPermission?.requestKey != requestKey ||
+                approval.prompt.options.none { it.optionId == optionId } ||
+                clockMs() >= approval.prompt.expiresAtEpochMs
+            ) return false
+            approval.decision.complete(RequestPermissionResult.selected(optionId))
+        }
 
     fun cancelPermissionRequest(requestKey: String): Boolean {
-        val deferred = synchronized(stateLock) { pendingPermissionDecisions.remove(requestKey) } ?: return false
-        return deferred.complete(RequestPermissionResult.cancelled())
+        val approval = synchronized(stateLock) { approvals[requestKey] } ?: return false
+        return approval.decision.complete(RequestPermissionResult.cancelled())
     }
 
     private fun cancelAllPendingPermissionPrompts() {
-        val all = synchronized(stateLock) {
-            val copy = pendingPermissionDecisions.values.toList()
-            pendingPermissionDecisions.clear()
-            copy
-        }
-        all.forEach { it.complete(RequestPermissionResult.cancelled()) }
+        acceptingPermissions = false
+        val all = approvals.values.toList()
+        approvals.clear()
+        all.forEach { it.decision.complete(RequestPermissionResult.cancelled()) }
     }
 
     private fun appendUserChunk(cur: ChatSessionState, block: ContentBlock): ChatSessionState {
         val chunkText = block.text.orEmpty()
         if (chunkText.isEmpty() && block.type != "image") return cur
         val last = cur.timeline.lastOrNull()
+        val images = if (block.type == "image") listOf("图片 (${block.mimeType ?: "image"})") else emptyList()
         return if (last is TimelineEntry.UserMessage) {
-            val updated = last.copy(text = last.text + chunkText)
+            val updated = last.copy(text = last.text + chunkText, imageSummaries = last.imageSummaries + images)
             cur.copy(timeline = cur.timeline.dropLast(1) + updated)
         } else {
             val item = TimelineEntry.UserMessage(
                 entryId = "user-replay-${entrySeq++}",
                 text = chunkText,
-                imageSummaries = if (block.type == "image") listOf("图片 (${block.mimeType ?: "image"})") else emptyList(),
+                imageSummaries = images,
             )
-            cur.copy(timeline = cur.timeline + item)
+            cur.copy(timeline = markAllAgentMessagesNotStreaming(cur.timeline) + item)
         }
     }
 
@@ -691,9 +833,6 @@ class SessionRepository(
         immediate: Boolean,
         transform: (ChatSessionState) -> ChatSessionState,
     ) {
-        var publishNowSnapshot: ChatSessionState? = null
-        var scheduleDelayMs: Long = 0L
-
         synchronized(stateLock) {
             val updated = transform(authoritativeState)
             authoritativeState = updated
@@ -704,29 +843,27 @@ class SessionRepository(
                 pendingThrottleJob?.cancel()
                 pendingThrottleJob = null
                 lastUiEmitEpochMs = now
-                publishNowSnapshot = updated
+                _uiState.value = updated
             } else if (pendingThrottleJob == null) {
-                scheduleDelayMs = (throttleIntervalMs - elapsed).coerceAtLeast(1L)
+                val scheduleDelayMs = (throttleIntervalMs - elapsed).coerceAtLeast(1L)
                 pendingThrottleJob = scope.launch {
                     delay(scheduleDelayMs)
-                    val delayedSnap = synchronized(stateLock) {
+                    synchronized(stateLock) {
+                        if (pendingThrottleJob !== coroutineContext[Job]) return@launch
                         pendingThrottleJob = null
                         lastUiEmitEpochMs = clockMs()
-                        authoritativeState
+                        _uiState.value = authoritativeState
                     }
-                    _uiState.value = delayedSnap
                 }
             }
         }
 
-        if (publishNowSnapshot != null) {
-            _uiState.value = publishNowSnapshot!!
-        }
     }
 
     companion object {
         const val UI_THROTTLE_INTERVAL_MS: Long = 40L
         const val PERMISSION_TIMEOUT_MS: Long = 5L * 60L * 1_000L
+        private val KNOWN_PERMISSION_KINDS = setOf("allow_once", "allow_always", "reject_once", "reject_always")
         const val INTERRUPTED_CONFIRMATION_MARKER = "[已中断 - 工具执行结果待确认]"
     }
 }

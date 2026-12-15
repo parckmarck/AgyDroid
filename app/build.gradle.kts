@@ -22,8 +22,9 @@ android {
         applicationId = "io.evanescia.agydroid"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 2
+        versionName = "1.0.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -72,15 +73,16 @@ android {
 
     buildFeatures {
         compose = true
-        buildConfig = true
     }
 
     packaging {
         jniLibs {
             // Required so PackageManager extracts libproot.so & libproot-loader.so to nativeLibraryDir with +x permissions
             useLegacyPackaging = true
-            // Preserve proot & static proot-loader ELF segments without llvm-strip modification
-            keepDebugSymbols += setOf("**/libproot.so", "**/libproot-loader.so")
+            // The release gate compares these pre-stripped libraries with the pinned staging inputs.
+            keepDebugSymbols += setOf(
+                "**/libproot.so", "**/libproot-loader.so", "**/libtalloc.so", "**/libandroid-shmem.so",
+            )
         }
         resources {
             excludes += setOf(
@@ -131,4 +133,6 @@ dependencies {
     debugImplementation(libs.androidx.compose.ui.tooling)
 
     testImplementation(libs.junit4)
+    androidTestImplementation(libs.junit4)
+    androidTestImplementation(libs.androidx.test.runner)
 }

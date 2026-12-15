@@ -6,7 +6,7 @@
 
 1. **绝不内置闭源 `agy` 可执行文件**：本仓库源码、构建缓存与发布的 APK 安装包均**不包含**专有的 Antigravity CLI (`agy`) 二进制文件。运行期所需的 `agy` 由用户在首次引导中知情同意后从官方渠道下载并校验哈希，或由用户自行本地导入。
 2. **`proot` 信任边界声明**：内置 `proot` 仅用于 `/data/data/com.termux/files/usr` 用户态路径重映射以兼容 Termux 软件包生态，**不构成针对不受信任代码的安全沙盒**。
-3. **16 KB 页大小兼容性边界声明**：APK 内随附的 `proot`、`libtalloc.so`、`libandroid-shmem.so` 已具备 `0x4000` (16 KB) `PT_LOAD` 段对齐；但上游 Maven 预编译件 `com.termux.termux-app:terminal-emulator:0.118.1` 中的 `libtermux.so` 仍为 `0x1000` (4 KB) 段对齐。AgyDroid 在挂载内嵌终端视图与创建 PTY 会话前会主动检测内核页大小与 `libtermux.so` 段对齐，在 16 KB 页内核设备上主动禁用内嵌终端页并保留原生 ACP 对话能力（防崩降级，尚未将 `libtermux.so` 重编译为原生 16 KB 对齐）。
+3. **16 KB 页大小兼容性边界声明**：APK 内随附的 `proot`、`libtalloc.so`、`libandroid-shmem.so` 已具备 `0x4000` (16 KB) `PT_LOAD` 段对齐；但上游 Maven 预编译件 `com.github.termux.termux-app:terminal-emulator:v0.118.1` 中的 `libtermux.so` 仍为 `0x1000` (4 KB) 段对齐。AgyDroid 在挂载内嵌终端视图与创建 PTY 会话前会主动检测内核页大小与 `libtermux.so` 段对齐，在 16 KB 页内核设备上主动禁用内嵌终端页并保留原生 ACP 对话能力（防崩降级，尚未将 `libtermux.so` 重编译为原生 16 KB 对齐）。
 
 ---
 

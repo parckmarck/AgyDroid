@@ -17,6 +17,7 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import io.evanescia.agydroid.app.AgyDroidApp
 import io.evanescia.agydroid.app.MainActivity
+import io.evanescia.agydroid.core.runtime.StopTriggerSource
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -34,17 +35,18 @@ class AgySessionService : LifecycleService() {
 
     override fun onCreate() {
         super.onCreate()
-        ensureNotificationChannel()
+        (application as AgyDroidApp).runtimeEnvManager.refreshEmergencyOverlay()
+        ensureNotificationChannel(this)
         initLocks()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
-        val app = application as? AgyDroidApp
+        val app = application as AgyDroidApp
 
         when (intent?.action) {
             ACTION_CANCEL_TURN -> {
-                app?.runtimeEnvManager?.acpSessionController?.cancelActiveTurn()
+                app.runtimeEnvManager.acpSessionController.cancelActiveTurn()
                 promoteToForeground(statusText = "正在取消当前对话轮次...", turnActive = false)
                 releaseTurnLocks()
                 return START_NOT_STICKY
@@ -53,9 +55,14 @@ class AgySessionService : LifecycleService() {
             ACTION_EMERGENCY_STOP -> {
                 releaseTurnLocks()
                 lifecycleScope.launch {
-                    app?.runtimeEnvManager?.acpSessionController?.emergencyStopTurnAndProcess(timeoutMs = 2_000L)
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelfResult(startId)
+                    try {
+                        app.runtimeEnvManager.executeThreeTierEmergencyStop(
+                            triggerSource = StopTriggerSource.NOTIFICATION,
+                            stopProcessAfterCooperativeCancel = true,
+                        )
+                    } finally {
+                        if (stopSelfResult(startId)) stopForeground(STOP_FOREGROUND_REMOVE)
+                    }
                 }
                 return START_NOT_STICKY
             }
@@ -102,9 +109,9 @@ class AgySessionService : LifecycleService() {
         }
     }
 
-    private fun hasLiveActiveTurn(app: AgyDroidApp?): Boolean {
-        val phase = app?.runtimeEnvManager?.acpSessionController?.repository?.currentSnapshot()?.turnPhase
-        return phase != null && phase != io.evanescia.agydroid.core.acp.client.SessionRepository.TurnPhase.IDLE
+    private fun hasLiveActiveTurn(app: AgyDroidApp): Boolean {
+        val phase = app.runtimeEnvManager.acpSessionController.repository.currentSnapshot().turnPhase
+        return phase != io.evanescia.agydroid.core.acp.client.SessionRepository.TurnPhase.IDLE
     }
 
     override fun onDestroy() {
@@ -172,21 +179,13 @@ class AgySessionService : LifecycleService() {
         } else {
             0
         }
-        runCatching {
+        try {
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+        } catch (error: RuntimeException) {
+            android.util.Log.w("AgySession", "Foreground start failed: ${error.javaClass.simpleName}")
+            releaseTurnLocks()
+            stopSelf()
         }
-    }
-
-    private fun ensureNotificationChannel() {
-        val manager = getSystemService(NotificationManager::class.java) ?: return
-        val channel = NotificationChannel(
-            CHANNEL_ID,
-            "AgyDroid 会话运行服务",
-            NotificationManager.IMPORTANCE_LOW,
-        ).apply {
-            description = "保障锁屏期间 Antigravity ACP 对话流与工具执行不断流，并提供急停控制"
-        }
-        manager.createNotificationChannel(channel)
     }
 
     private fun buildForegroundNotification(
@@ -216,7 +215,7 @@ class AgySessionService : LifecycleService() {
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(io.evanescia.agydroid.R.drawable.ic_stat_evanescia)
             .setColor(0xFFFF6B9D.toInt())
-            .setContentTitle("AgyDroid | 绯英后台会话守护")
+            .setContentTitle("AgyDroid 后台会话守护")
             .setContentText(statusText)
             .setContentIntent(contentPending)
             .setOngoing(true)
@@ -251,6 +250,15 @@ class AgySessionService : LifecycleService() {
         const val ACTION_STOP_SERVICE = "io.evanescia.agydroid.action.STOP_SERVICE"
         const val EXTRA_STATUS_TEXT = "extra_status_text"
 
+        fun ensureNotificationChannel(context: Context) {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            manager.createNotificationChannel(
+                NotificationChannel(CHANNEL_ID, "AgyDroid 会话运行服务", NotificationManager.IMPORTANCE_LOW).apply {
+                    description = "后台运行对话与工具任务，提供取消与急停控制"
+                },
+            )
+        }
+
         fun createBridge(context: Context): io.evanescia.agydroid.core.runtime.AcpSessionController.ForegroundServiceBridge {
             val appCtx = context.applicationContext
             return object : io.evanescia.agydroid.core.runtime.AcpSessionController.ForegroundServiceBridge {
@@ -278,7 +286,7 @@ class AgySessionService : LifecycleService() {
             statusText: String?,
             requireForegroundStart: Boolean,
         ) {
-            runCatching {
+            try {
                 val intent = Intent(appCtx, AgySessionService::class.java).apply {
                     this.action = action
                     if (!statusText.isNullOrBlank()) {
@@ -290,6 +298,8 @@ class AgySessionService : LifecycleService() {
                 } else {
                     appCtx.startService(intent)
                 }
+            } catch (error: RuntimeException) {
+                android.util.Log.w("AgySession", "Service dispatch failed: ${error.javaClass.simpleName}")
             }
         }
     }

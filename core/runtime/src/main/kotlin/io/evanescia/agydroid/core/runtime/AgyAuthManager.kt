@@ -189,8 +189,6 @@ class AgyAuthManager(
     @Volatile
     private var activeTimeoutJob: Job? = null
 
-    fun hasGeminiConfigDir(): Boolean = paths.geminiDir.isDirectory
-
     fun hasSavedOAuthCredentials(): Boolean = findOAuthCredentialFiles().isNotEmpty()
 
     suspend fun switchToSavedGoogleOAuth(): AuthStatus = authMutex.withLock {
@@ -379,13 +377,13 @@ class AgyAuthManager(
 
         val bridgeSession = oauthBridgeServer.startSession { payload ->
             val cur = _loginFlowState.value
-            if (cur is OAuthLoginFlowState.AwaitingBrowserCallback) {
-                _loginFlowState.value = cur.copy(
+            if (cur is OAuthLoginFlowState.AwaitingBrowserCallback && cur.startedAtEpochMs == now) {
+                _loginFlowState.compareAndSet(cur, cur.copy(
                     authUrl = payload.authUrl,
                     expectedCallbackPort = payload.expectedCallbackPort ?: cur.expectedCallbackPort,
                     usesStdinCodePrompt = cur.usesStdinCodePrompt || payload.usesRemoteCodeCallback,
                     statusMessage = "已获取 Google OAuth 授权地址，请在浏览器完成授权。",
-                )
+                ))
             }
         }
 
@@ -419,8 +417,8 @@ class AgyAuthManager(
 
         // Monitor stdout/stderr both for printed fallback URLs and error diagnostics
         val diagnosticTail = StringBuilder()
-        startOutputScanner(managedGroup.process.inputStream, diagnosticTail)
-        startOutputScanner(managedGroup.process.errorStream, diagnosticTail)
+        startOutputScanner(managedGroup, managedGroup.process.inputStream, diagnosticTail)
+        startOutputScanner(managedGroup, managedGroup.process.errorStream, diagnosticTail)
 
         activeTimeoutJob = scope.launch {
             delay(loginTimeoutMs)
@@ -489,11 +487,11 @@ class AgyAuthManager(
     fun markBrowserLaunched() {
         val current = _loginFlowState.value
         if (current is OAuthLoginFlowState.AwaitingBrowserCallback) {
-            _loginFlowState.value = current.copy(
+            _loginFlowState.compareAndSet(current, current.copy(
                 browserLaunched = true,
                 returnedFromBrowserWithoutCompletion = false,
                 statusMessage = "已在浏览器打开授权页，完成授权后将自动返回...",
-            )
+            ))
         }
     }
 
@@ -517,16 +515,16 @@ class AgyAuthManager(
         }
 
         val current = _loginFlowState.value
-        if (current is OAuthLoginFlowState.AwaitingBrowserCallback) {
+        if (current is OAuthLoginFlowState.AwaitingBrowserCallback && current.bridgePort == initial.bridgePort) {
             val guidance = if (current.usesStdinCodePrompt) {
                 "已从浏览器返回：请将网页展示的授权码（或跳转后的完整 https://antigravity.google/oauth-callback?... 链接）粘贴至下方提交；若放弃登录可点击“取消本次登录并重试”。"
             } else {
                 "检测到从浏览器返回但尚未收到回调：若已关闭页面可点击“取消并重试”；若浏览器因 VPN 无法访问 127.0.0.1，请在下方粘贴回调链接完成授权。"
             }
-            _loginFlowState.value = current.copy(
+            _loginFlowState.compareAndSet(current, current.copy(
                 returnedFromBrowserWithoutCompletion = true,
                 statusMessage = guidance,
-            )
+            ))
         }
     }
 
@@ -551,17 +549,19 @@ class AgyAuthManager(
      * 2. Writing a PKCE authorization code or `https://antigravity.google/oauth-callback?code=...` URL
      *    to the waiting `agy acp --login` process `stdin` (matching real `agy 1.5.18` Android behavior).
      */
-    suspend fun replayManualCallbackUrl(rawPastedUrl: String): OAuthBridgeServer.CallbackReplayResult {
+    suspend fun replayManualCallbackUrl(rawPastedUrl: String): OAuthBridgeServer.CallbackReplayResult = authMutex.withLock {
         val current = _loginFlowState.value as? OAuthLoginFlowState.AwaitingBrowserCallback
             ?: throw IllegalStateException("当前没有正在等待回调的登录会话，请先点击“Google 账号登录”")
 
         val trimmed = rawPastedUrl.trim()
-        require(trimmed.isNotEmpty()) { "请输入授权码或完整的回调链接" }
+        require(trimmed.isNotEmpty() && trimmed.length <= 8192) { "请输入有效的授权码或完整的回调链接" }
+        val expectedState = current.authUrl?.let { oauthBridgeServer.parseAndValidateOutboundAuthUrl(it).expectedState }
 
         val result = if (trimmed.startsWith("http://", ignoreCase = true)) {
             oauthBridgeServer.replayManualCallbackUrl(
                 rawCallbackUrl = trimmed,
                 expectedCallbackPort = current.expectedCallbackPort,
+                expectedState = expectedState,
             )
         } else if (trimmed.startsWith("https://", ignoreCase = true)) {
             val uri = runCatching { java.net.URI(trimmed) }.getOrElse {
@@ -569,18 +569,21 @@ class AgyAuthManager(
             }
             val host = uri.host?.lowercase().orEmpty()
             val path = uri.rawPath.orEmpty()
-            if (host != "antigravity.google" || !path.startsWith("/oauth-callback")) {
+            if (host != "antigravity.google" || path != "/oauth-callback" ||
+                uri.rawUserInfo != null || uri.port !in listOf(-1, 443) || uri.rawFragment != null
+            ) {
                 throw SecurityException("已拒绝非官方 HTTPS 回调域名 ($host)：仅支持 127.0.0.1 回环或 https://antigravity.google/oauth-callback")
             }
             val qMap = OAuthBridgeServer.parseQueryMap(uri.rawQuery.orEmpty())
-            if (qMap["code"].isNullOrBlank()) {
-                throw IllegalArgumentException("官方回调链接缺少授权码参数 (code=...)")
-            }
+            require(expectedState == null || qMap["state"] == expectedState) { "回调与当前登录会话不匹配" }
+            require(current.usesStdinCodePrompt) { "当前登录未请求粘贴授权码" }
+            require(!qMap["code"].isNullOrBlank() && "error" !in qMap) { "官方回调未返回有效的授权码" }
             writeStdinLineToActiveLoginProcess(trimmed)
         } else if ("://" in trimmed) {
             throw SecurityException("不支持的回调链接协议")
         } else {
             // Raw authorization code pasted from https://antigravity.google/oauth-callback
+            require(current.usesStdinCodePrompt) { "当前登录需要完整的回调链接" }
             if (trimmed.length !in 8..2048 || trimmed.any { it.isWhitespace() || it.isISOControl() }) {
                 throw IllegalArgumentException("授权码格式无效，请粘贴完整无空格的授权码或回调链接")
             }
@@ -593,7 +596,7 @@ class AgyAuthManager(
                 statusMessage = result.message,
             )
         }
-        return result
+        result
     }
 
     private suspend fun writeStdinLineToActiveLoginProcess(singleLinePayload: String): OAuthBridgeServer.CallbackReplayResult =
@@ -729,10 +732,23 @@ class AgyAuthManager(
      *    deletes all OAuth credential files, and re-scans disk to verify zero credentials remain.
      */
     suspend fun logoutDetailed(): LogoutResult = authMutex.withLock {
-        val hadOAuthFiles = withContext(Dispatchers.IO) { findOAuthCredentialFiles().isNotEmpty() }
-        terminateActiveLoginInternal()
+        withContext(kotlinx.coroutines.NonCancellable + Dispatchers.IO) { purgeLogin() }
+    }
+
+    private suspend fun purgeLogin(): LogoutResult {
+        val cleanupErrors = ArrayList<String>()
+        runCatching { terminateActiveLoginInternal() }.onFailure { cleanupErrors.add("未能结束登录进程") }
         thirdPartyBridgeServer.stop()
-        persistentSessionController.stopActivePersistentSession()
+        runCatching { persistentSessionController.stopActivePersistentSession() }.onFailure {
+            cleanupErrors.add("未能确认后台会话已关闭")
+        }
+        val hadOAuthFiles = runCatching {
+            requireSafeCredentialPaths()
+            findOAuthCredentialFiles().isNotEmpty()
+        }.getOrElse {
+            cleanupErrors.add("无法核验 OAuth 凭据目录")
+            false
+        }
 
         val shouldRunCliLogout = cliLogoutRunner != null && hadOAuthFiles
         var cliLogoutAttempted = false
@@ -740,9 +756,7 @@ class AgyAuthManager(
         var cliLogoutOk = !shouldRunCliLogout
         var cliLogoutMsg: String? = null
         if (shouldRunCliLogout) {
-            withContext(Dispatchers.IO) {
-                runCatching { cliLogoutRunner?.invoke() }
-            }.fold(
+            runCatching { cliLogoutRunner?.invoke() }.fold(
                 onSuccess = {
                     cliLogoutAttempted = true
                     cliLogoutOk = true
@@ -762,7 +776,6 @@ class AgyAuthManager(
             )
         }
 
-        val cleanupErrors = ArrayList<String>()
         val secretsCleared = runCatching {
             secretStore.clearAuthSecretsSynchronously()
         }.getOrElse { err ->
@@ -770,7 +783,7 @@ class AgyAuthManager(
             false
         }
 
-        withContext(Dispatchers.IO) {
+        return run {
             val envPath = paths.agyDynamicCliEnvFile.toPath()
             runCatching { Files.deleteIfExists(envPath) }.onFailure { err ->
                 cleanupErrors.add("删除 agy-cli.env 失败(${SensitiveLogSanitizer.redact(err.message.orEmpty())})")
@@ -800,8 +813,15 @@ class AgyAuthManager(
                 cleanupErrors.add("重置 settings.json 失败(${SensitiveLogSanitizer.redact(err.message.orEmpty())})")
             }
 
-            val deletedCount = purgeGeminiCredentialFilesPreservingHistory(cleanupErrors)
-            val remaining = findOAuthCredentialFiles().map { it.name }
+            var deletedCount = 0
+            val remaining = runCatching {
+                requireSafeCredentialPaths()
+                deletedCount = purgeGeminiCredentialFilesPreservingHistory(cleanupErrors)
+                findOAuthCredentialFiles().map { it.name }
+            }.getOrElse {
+                cleanupErrors.add("无法核验本地 OAuth 凭据清除结果")
+                emptyList()
+            }
 
             val result = LogoutResult(
                 deletedCredentialFiles = deletedCount,
@@ -816,6 +836,7 @@ class AgyAuthManager(
                 cleanupErrors = cleanupErrors,
             )
             if (result.localPurgeVerified) {
+                secretStore.onboardingCompleted = false
                 _loginFlowState.value = OAuthLoginFlowState.Idle
             }
             result
@@ -880,6 +901,7 @@ class AgyAuthManager(
         effectiveModel: String?,
         geminiCustomConfig: ThirdPartyApiConfig?,
     ) {
+        requireSafeCredentialPaths()
         val settingsFile = paths.cliSettingsFile
         settingsFile.parentFile?.mkdirs()
 
@@ -1006,6 +1028,13 @@ class AgyAuthManager(
         }
     }
 
+    private fun requireSafeCredentialPaths() {
+        val file = paths.cliSettingsFile
+        if (listOf(paths.homeDir, paths.geminiDir, file.parentFile, file).any { Files.isSymbolicLink(it.toPath()) }) {
+            throw IOException("Refusing a symlink in the CLI credential/settings path")
+        }
+    }
+
     internal fun findOAuthCredentialFiles(): List<File> {
         val root = paths.geminiDir
         if (!root.isDirectory) return emptyList()
@@ -1056,7 +1085,7 @@ class AgyAuthManager(
 
     private fun enforceOwnerOnlyOnCredentialFiles() {
         for (file in findOAuthCredentialFiles()) {
-            setOwnerRwOnly(file)
+            if (!Files.isSymbolicLink(file.toPath())) setOwnerRwOnly(file)
         }
     }
 
@@ -1072,11 +1101,16 @@ class AgyAuthManager(
         oauthBridgeServer.stop()
     }
 
-    private fun startOutputScanner(stream: java.io.InputStream, diagnosticTail: StringBuilder) {
+    private fun startOutputScanner(
+        owner: ProcessGroupLauncher.ManagedProcessGroup,
+        stream: java.io.InputStream,
+        diagnosticTail: StringBuilder,
+    ) {
         Thread(
             {
                 runCatching {
                     stream.bufferedReader(StandardCharsets.UTF_8).forEachLine { line ->
+                        if (activeLoginProcessGroup !== owner) return@forEachLine
                         val sanitized = SensitiveLogSanitizer.redact(line)
                         synchronized(diagnosticTail) {
                             if (diagnosticTail.length > 2048) {
@@ -1090,20 +1124,22 @@ class AgyAuthManager(
                                 val parsed = runCatching {
                                     oauthBridgeServer.parseAndValidateOutboundAuthUrl(detectedUrl)
                                 }.getOrNull()
-                                if (parsed != null) {
-                                    _loginFlowState.value = cur.copy(
+                                if (parsed != null && activeLoginProcessGroup === owner) {
+                                    _loginFlowState.compareAndSet(cur, cur.copy(
                                         authUrl = parsed.authUrl,
                                         expectedCallbackPort = parsed.expectedCallbackPort ?: cur.expectedCallbackPort,
                                         usesStdinCodePrompt = cur.usesStdinCodePrompt || parsed.usesRemoteCodeCallback,
                                         statusMessage = "已捕获 Google OAuth 授权地址，请在浏览器完成登录。",
-                                    )
+                                    ))
                                 }
                             }
                         }
                         if (line.contains("paste the authorization code", ignoreCase = true)) {
                             val cur = _loginFlowState.value
                             if (cur is OAuthLoginFlowState.AwaitingBrowserCallback && !cur.usesStdinCodePrompt) {
-                                _loginFlowState.value = cur.copy(usesStdinCodePrompt = true)
+                                if (activeLoginProcessGroup === owner) {
+                                    _loginFlowState.compareAndSet(cur, cur.copy(usesStdinCodePrompt = true))
+                                }
                             }
                         }
                     }

@@ -25,9 +25,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify non-bundling of proprietary agy binary
+      - name: Verify script syntax and non-bundling compliance
         run: |
           set -eu
+          for script in gradlew scripts/*.sh app/src/main/assets/shims/*; do sh -n "$script"; done
+          PYTHONPYCACHEPREFIX="$RUNNER_TEMP/pycache" python3 -m py_compile scripts/*.py
+          set -o pipefail
+          git ls-files -z | python3 scripts/verify-apk-release-gates.py --check-tracked-files
+          python3 -B -m unittest discover -s scripts -p 'test_release_gates.py'
           if [ -f "app/src/main/assets/agy" ] || [ -f "app/src/main/assets/bin/agy" ]; then
             echo "FATAL: Proprietary agy binary detected in assets. Aborting release." >&2
             exit 1
@@ -56,11 +61,10 @@ jobs:
       - name: Prepare release signing keystore
         id: signing
         env:
-          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
-          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
-          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
-          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-          IS_TAG_PUSH: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          RELEASE_KEYSTORE_BASE64: ${{ !inputs.dry_run && secrets.RELEASE_KEYSTORE_BASE64 || '' }}
+          RELEASE_STORE_PASSWORD: ${{ !inputs.dry_run && secrets.RELEASE_STORE_PASSWORD || '' }}
+          RELEASE_KEY_ALIAS: ${{ !inputs.dry_run && secrets.RELEASE_KEY_ALIAS || '' }}
+          RELEASE_KEY_PASSWORD: ${{ !inputs.dry_run && secrets.RELEASE_KEY_PASSWORD || '' }}
           DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -eu
@@ -73,8 +77,11 @@ jobs:
             printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
             echo "keystore_path=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
             echo "mode=prod" >> "$GITHUB_OUTPUT"
-          elif [ "$IS_TAG_PUSH" != "true" ] && [ "$DRY_RUN" = "true" ]; then
+          elif [ "$DRY_RUN" = "true" ]; then
             echo "Notice: Generating ephemeral keystore for workflow_dispatch dry_run..."
+            TEMP_PASSWORD=$(openssl rand -hex 32)
+            echo "::add-mask::$TEMP_PASSWORD"
+            export TEMP_PASSWORD
             keytool -genkeypair \
               -keystore "$KEYSTORE_PATH" \
               -storetype PKCS12 \
@@ -82,9 +89,10 @@ jobs:
               -keyalg RSA \
               -keysize 2048 \
               -validity 30 \
-              -storepass dryrun-password \
-              -keypass dryrun-password \
-              -dname "CN=AgyDroid DryRun, O=Evanescia, C=US"
+              -storepass:env TEMP_PASSWORD \
+              -keypass:env TEMP_PASSWORD \
+              -dname "CN=AgyDroid DryRun, O=AgyDroid, C=US"
+            echo "temporary_password=$TEMP_PASSWORD" >> "$GITHUB_OUTPUT"
             echo "keystore_path=$KEYSTORE_PATH" >> "$GITHUB_OUTPUT"
             echo "mode=dryrun" >> "$GITHUB_OUTPUT"
           else
@@ -92,23 +100,30 @@ jobs:
             exit 1
           fi
 
-      - name: Run mandatory unit tests, Lint, Debug & signed Release build gates
+      - name: Run all module JVM unit tests
+        run: ./gradlew testDebugUnitTest
+
+      - name: Run Lint, Debug and signed Release build gates
         env:
           SIGNING_STORE_FILE: ${{ steps.signing.outputs.keystore_path }}
-          SIGNING_STORE_PASSWORD: ${{ steps.signing.outputs.mode == 'prod' && secrets.RELEASE_STORE_PASSWORD || 'dryrun-password' }}
+          SIGNING_STORE_PASSWORD: ${{ steps.signing.outputs.mode == 'prod' && secrets.RELEASE_STORE_PASSWORD || steps.signing.outputs.temporary_password }}
           SIGNING_KEY_ALIAS: ${{ steps.signing.outputs.mode == 'prod' && secrets.RELEASE_KEY_ALIAS || 'dryrun' }}
-          SIGNING_KEY_PASSWORD: ${{ steps.signing.outputs.mode == 'prod' && secrets.RELEASE_KEY_PASSWORD || 'dryrun-password' }}
+          SIGNING_KEY_PASSWORD: ${{ steps.signing.outputs.mode == 'prod' && secrets.RELEASE_KEY_PASSWORD || steps.signing.outputs.temporary_password }}
         run: |
-          ./gradlew \
-            testDebugUnitTest \
-            lintRelease \
-            assembleDebug \
-            assembleRelease
+          ./gradlew lintRelease assembleDebug assembleRelease :app:compileDebugAndroidTestKotlin
+          version_args=(--expected-version-name 1.0.0)
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            version_args=(--expected-version-name "${GITHUB_REF_NAME#v}")
+          fi
+          python3 scripts/verify-apk-release-gates.py "${version_args[@]}" app/build/outputs/mapping/release/mapping.txt app/build/outputs/apk/{debug,release}/*.apk
 
       - name: Assemble release bundle and SHA256SUMS
         run: |
           set -eu
-          VERSION_LABEL="${GITHUB_REF_NAME:-dry-run}"
+          VERSION_LABEL="dry-run"
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            VERSION_LABEL="${GITHUB_REF_NAME//\//-}"
+          fi
           DIST_DIR="$GITHUB_WORKSPACE/dist"
           mkdir -p "$DIST_DIR"
 
@@ -125,7 +140,7 @@ jobs:
 
           (
             cd "$DIST_DIR"
-            sha256sum ./*.apk ./*.tar.gz THIRD_PARTY_NOTICES.md GPL_SOURCE_MANIFEST.md BOOTSTRAP_PACKAGES_INVENTORY.md > SHA256SUMS.txt
+            sha256sum ./*.apk ./*.tar.gz LICENSE THIRD_PARTY_NOTICES.md GPL_SOURCE_MANIFEST.md BOOTSTRAP_PACKAGES_INVENTORY.md > SHA256SUMS.txt
           )
           cat "$DIST_DIR/SHA256SUMS.txt"
 
@@ -138,14 +153,16 @@ jobs:
           retention-days: 30
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           body_path: dist/GPL_SOURCE_MANIFEST.md
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             dist/*.apk
             dist/*.tar.gz
+            dist/LICENSE
             dist/THIRD_PARTY_NOTICES.md
             dist/GPL_SOURCE_MANIFEST.md
             dist/BOOTSTRAP_PACKAGES_INVENTORY.md

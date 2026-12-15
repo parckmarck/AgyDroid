@@ -74,7 +74,7 @@ fetch_pinned_source() {
     fi
 
     echo "==> Downloading pinned source $label..."
-    curl -fsSL --retry 3 -o "$dest_file.part" "$url"
+    curl -fsSL --proto '=https,file' --proto-redir '=https' --retry 3 -o "$dest_file.part" "$url"
     verify_sha256 "$dest_file.part" "$expected_sha" "$label"
     mv -f "$dest_file.part" "$dest_file"
 }
@@ -127,7 +127,16 @@ cp -f "$BOOTSTRAP_LOCK_FILE" "$OUT_DIR/bootstrap-packages-sources.lock.tsv"
 
 (
     cd "$OUT_DIR"
-    LC_ALL=C sha256sum ./*.tar.gz bootstrap-upstream-sources/* > SOURCE_SHA256SUMS.txt
+    set -- "${TERMUX_PACKAGES_TAR##*/}" \
+        "termux-proot-${TERMUX_PROOT_TAG}-${TERMUX_PROOT_COMMIT}.tar.gz" \
+        "talloc-${LIBTALLOC_VERSION}.tar.gz" \
+        "libandroid-shmem-${TERMUX_SHMEM_TAG}-${TERMUX_SHMEM_COMMIT}.tar.gz" \
+        "termux-app-${TERMUX_APP_TAG}-${TERMUX_APP_COMMIT}.tar.gz" \
+        bootstrap-upstream-sources/BOOTSTRAP_UPSTREAM_SHA256SUMS.txt
+    while read -r digest filename; do
+        set -- "$@" "bootstrap-upstream-sources/$filename"
+    done < bootstrap-upstream-sources/BOOTSTRAP_UPSTREAM_SHA256SUMS.txt
+    LC_ALL=C sha256sum "$@" > SOURCE_SHA256SUMS.txt
 )
 
 MANIFEST="$OUT_DIR/GPL_SOURCE_MANIFEST.md"
@@ -167,5 +176,13 @@ $(cat "$OUT_DIR/SOURCE_SHA256SUMS.txt")
 \`\`\`
 EOF
 
-tar -czf "$OUT_DIR/../agydroid-corresponding-gpl-sources.tar.gz" -C "$OUT_DIR" .
+(
+    cd "$OUT_DIR"
+    set -- LICENSE THIRD_PARTY_NOTICES.md upstream-assets.lock.env bootstrap-packages-sources.lock.tsv \
+        GPL_SOURCE_MANIFEST.md BOOTSTRAP_PACKAGES_INVENTORY.md SOURCE_SHA256SUMS.txt
+    while read -r digest filename; do
+        set -- "$@" "$filename"
+    done < SOURCE_SHA256SUMS.txt
+    tar -czf ../agydroid-corresponding-gpl-sources.tar.gz "$@"
+)
 echo "==> Created $OUT_DIR/../agydroid-corresponding-gpl-sources.tar.gz"

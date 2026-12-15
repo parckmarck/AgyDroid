@@ -30,6 +30,8 @@ android {
 
 dependencies {
     api(project(":core:acp"))
+    api(project(":core:mcp-host"))
+    api(project(":core:device-control"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.security.crypto)
     implementation(libs.kotlinx.coroutines.android)

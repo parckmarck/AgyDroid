@@ -315,20 +315,20 @@ fun EvanesciaSplashOverlay(
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                text = "✦  EVANESCIA  |  PHANTASMAGORIA  ✦",
+                text = "AGYDROID",
                 color = EvanesciaPalette.ArbiterGold,
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Bold,
                 letterSpacing = 2.2.sp,
             )
             Text(
-                text = "AgyDroid  绯英终端",
+                text = "AgyDroid",
                 color = EvanesciaPalette.FrostText,
                 style = MaterialTheme.typography.headlineMedium,
             )
             Spacer(modifier = Modifier.height(2.dp))
             Text(
-                text = "「一把尺刀裁定正邪，落英刹那亦见真章」",
+                text = "Antigravity Android 客户端",
                 color = EvanesciaPalette.SakuraSoft,
                 style = MaterialTheme.typography.bodySmall,
                 letterSpacing = 0.8.sp,

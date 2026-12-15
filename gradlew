@@ -22,7 +22,7 @@ fi
 if command -v gradle >/dev/null 2>&1; then
     INSTALLED_VER=$(gradle --version 2>/dev/null | awk '/^Gradle / {print $2; exit}' || true)
     case "$INSTALLED_VER" in
-        8.9*|8.1[0-9]*|9.*)
+        "$GRADLE_VERSION")
             exec gradle -p "$APP_HOME" "$@"
             ;;
     esac

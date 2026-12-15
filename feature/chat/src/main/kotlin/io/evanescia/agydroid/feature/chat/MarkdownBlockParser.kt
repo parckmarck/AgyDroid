@@ -1,12 +1,21 @@
 package io.evanescia.agydroid.feature.chat
 
 import androidx.compose.runtime.Immutable
+import io.evanescia.agydroid.core.acp.protocol.PlanEntryItem
 
-/**
- * Lightweight, allocation-conscious Markdown block parser producing `@Immutable` blocks so
- * historical completed chat bubbles are cached without re-parsing while the active streaming
- * bubble updates smoothly at 40ms intervals.
- */
+// Copy the source, not the formatted blocks: markup, indentation and line endings matter.
+internal fun copyableText(source: String): String? = source.takeUnless { it.isBlank() }
+
+internal fun planText(steps: List<PlanEntryItem>): String =
+    steps.filter { it.content.isNotBlank() }.joinToString("\n") { step ->
+        val icon = when (step.status) {
+            "completed", "done" -> "✓"
+            "in_progress" -> "●"
+            else -> "○"
+        }
+        "$icon ${step.content}"
+    }
+
 object MarkdownBlockParser {
     @Immutable
     data class ParsedDocument(
@@ -60,7 +69,7 @@ object MarkdownBlockParser {
                     codeLanguage = trimmedStart.removePrefix("```").trim()
                     codeBuf.setLength(0)
                 } else {
-                    blocks.add(Block.CodeBlock(language = codeLanguage, code = codeBuf.toString().trimEnd('\n')))
+                    blocks.add(Block.CodeBlock(language = codeLanguage, code = codeBuf.toString().removeSuffix("\n")))
                     inCodeFence = false
                     codeLanguage = ""
                     codeBuf.setLength(0)
@@ -113,8 +122,7 @@ object MarkdownBlockParser {
         }
 
         if (inCodeFence) {
-            // Unclosed streaming code fence: render live in-progress code block!
-            blocks.add(Block.CodeBlock(language = codeLanguage, code = codeBuf.toString().trimEnd('\n')))
+            blocks.add(Block.CodeBlock(language = codeLanguage, code = codeBuf.toString().removeSuffix("\n")))
         } else {
             flushParagraph()
         }

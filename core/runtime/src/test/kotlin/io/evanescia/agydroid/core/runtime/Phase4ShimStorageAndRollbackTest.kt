@@ -65,7 +65,7 @@ class Phase4ShimStorageAndRollbackTest {
         try {
             val paths = RuntimePaths.fromAppDataDir(tempRoot, "/system/lib64")
             val store = InMemoryRuntimeSecretStore()
-            val binaryManager = AgyBinaryManager(paths = paths, secretStore = store, smokeTester = null)
+            val binaryManager = AgyBinaryManager(paths = paths, secretStore = store, smokeTester = scriptSmokeTester(paths))
 
             val deployedAgyShim = paths.agyShim
             makeExecutable(deployedAgyShim, File(shimsAssetDir, "agy").readText(StandardCharsets.UTF_8))

@@ -69,19 +69,7 @@ private val ExtraKeyBladeShape = CutCornerShape(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun TerminalScreen(
-    runtimeEnvManager: RuntimeEnvManager? = null,
-) {
-    if (runtimeEnvManager == null) {
-        Box(
-            modifier = Modifier.fillMaxSize().padding(24.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Text("终端视图未绑定 RuntimeEnvManager", style = MaterialTheme.typography.bodyLarge)
-        }
-        return
-    }
-
+fun TerminalScreen(runtimeEnvManager: RuntimeEnvManager) {
     val context = LocalContext.current
     val sessionManager = remember(runtimeEnvManager) {
         TerminalSessionManager.getOrCreate(context, runtimeEnvManager)
@@ -281,7 +269,7 @@ fun TerminalScreen(
 
                     activeTab?.let { tab ->
                         Text(
-                            text = "✦ 尺刀终端 | 工作区：${tab.workspacePath} | 垫片防冲突：已启用 (shims/agy)",
+                            text = "终端 | 工作区：${tab.workspacePath} | 垫片防冲突：已启用 (shims/agy)",
                             style = MaterialTheme.typography.labelSmall,
                             color = EvanesciaPalette.BlossomMutedText,
                         )
@@ -457,7 +445,7 @@ fun TerminalScreen(
                         .fillMaxWidth(),
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text("正在展开尺刀终端环境...", style = MaterialTheme.typography.bodyMedium)
+                    Text("正在初始化终端环境...", style = MaterialTheme.typography.bodyMedium)
                 }
             }
         }

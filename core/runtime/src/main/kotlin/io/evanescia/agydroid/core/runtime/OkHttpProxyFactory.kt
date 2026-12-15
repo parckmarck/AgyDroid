@@ -45,7 +45,7 @@ object OkHttpProxyFactory {
         val uri = try {
             URI(normalizedInput)
         } catch (e: Exception) {
-            throw IllegalArgumentException("代理地址格式无效：${SensitiveLogSanitizer.redact(rawProxyUrl)}", e)
+            throw IllegalArgumentException("代理地址格式无效")
         }
 
         val scheme = uri.scheme?.lowercase().orEmpty()
@@ -103,16 +103,12 @@ object OkHttpProxyFactory {
             .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
             .writeTimeout(15L, TimeUnit.SECONDS)
             .followRedirects(true)
-            .followSslRedirects(true)
+            .followSslRedirects(false)
 
         if (parsedProxy != null) {
             val configuredProxy = Proxy(
                 parsedProxy.proxyType,
                 InetSocketAddress.createUnresolved(parsedProxy.host, parsedProxy.port),
-            )
-            val resolvedProxy = Proxy(
-                parsedProxy.proxyType,
-                InetSocketAddress(parsedProxy.host, parsedProxy.port),
             )
             builder.proxySelector(
                 object : ProxySelector() {
@@ -120,7 +116,7 @@ object OkHttpProxyFactory {
                         if (uri == null || isLoopbackHost(uri.host)) {
                             return listOf(Proxy.NO_PROXY)
                         }
-                        return listOf(if ( resolvedProxy.address() != null ) resolvedProxy else configuredProxy)
+                        return listOf(configuredProxy)
                     }
 
                     override fun connectFailed(uri: URI?, sa: SocketAddress?, ioe: IOException?) = Unit

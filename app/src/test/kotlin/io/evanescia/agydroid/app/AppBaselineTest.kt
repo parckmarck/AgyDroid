@@ -18,6 +18,7 @@ class AppBaselineTest {
         val initJson = AcpJson.encodeToString(InitializeParams.serializer(), InitializeParams())
         val roundTrip = AcpJson.decodeFromString(InitializeParams.serializer(), initJson)
         assertEquals(1, roundTrip.protocolVersion)
+        assertEquals("1.0.0", roundTrip.clientInfo.version)
         assertFalse(roundTrip.clientCapabilities.terminal)
 
         val toolsJson = AcpJson.encodeToString(

@@ -17,6 +17,7 @@ object ProcessGroupLauncher {
         val pid: Int?,
         val dedicatedProcessGroup: Boolean,
     ) {
+        private val terminationStarted = java.util.concurrent.atomic.AtomicBoolean()
         fun isAlive(): Boolean = process.isAlive
 
         fun waitFor(timeoutMs: Long): Boolean =
@@ -26,7 +27,7 @@ object ProcessGroupLauncher {
          * Terminates all descendants and the `-pgid` process group safely.
          */
         fun terminateProcessGroup(gracePeriodMs: Long = 150L) {
-            runCatching { process.outputStream.close() }
+            if (!terminationStarted.compareAndSet(false, true)) return
 
             val rootPid = pid
             val descendants = if (rootPid != null && rootPid > 1) {
@@ -40,12 +41,10 @@ object ProcessGroupLauncher {
                 dedicatedProcessGroup && candidate > 1 && (hostPid == null || candidate != hostPid)
             }
 
-            if (safePgid != null) {
-                sendPosixSignalToProcessGroup(pgid = safePgid, forceKill = false)
-            }
-            runCatching { process.destroy() }
-
             if (gracePeriodMs > 0L) {
+                runCatching { process.outputStream.close() }
+                if (safePgid != null) sendPosixSignalToProcessGroup(pgid = safePgid, forceKill = false)
+                runCatching { process.destroy() }
                 runCatching { process.waitFor(gracePeriodMs, TimeUnit.MILLISECONDS) }
             }
 
@@ -60,6 +59,7 @@ object ProcessGroupLauncher {
             }
             if (process.isAlive) {
                 runCatching { process.destroyForcibly() }
+                runCatching { process.waitFor(300, TimeUnit.MILLISECONDS) }
             }
         }
     }

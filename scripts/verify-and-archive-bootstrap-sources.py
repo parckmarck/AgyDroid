@@ -42,14 +42,14 @@ def parse_dpkg_status_from_zip(zip_path: str) -> dict[str, str]:
             continue
         pkg = None
         ver = None
-        installed = True
+        installed = False
         for line in stanza.splitlines():
             if line.startswith("Package: "):
                 pkg = line.split(": ", 1)[1].strip()
             elif line.startswith("Version: "):
                 ver = line.split(": ", 1)[1].strip()
-            elif line.startswith("Status: ") and "installed" not in line:
-                installed = False
+            elif line.startswith("Status: "):
+                installed = line.split()[-1] == "installed"
         if pkg and ver and installed:
             pkgs[pkg] = ver
     return pkgs
@@ -57,6 +57,7 @@ def parse_dpkg_status_from_zip(zip_path: str) -> dict[str, str]:
 
 def parse_lock_tsv(tsv_path: str) -> list[dict[str, str]]:
     rows: list[dict[str, str]] = []
+    filenames = {"BOOTSTRAP_UPSTREAM_SHA256SUMS.txt"}
     with open(tsv_path, "r", encoding="utf-8") as f:
         for line_no, raw in enumerate(f, start=1):
             line = raw.rstrip("\r\n")
@@ -74,6 +75,9 @@ def parse_lock_tsv(tsv_path: str) -> list[dict[str, str]]:
                     raise RuntimeError(f"Missing/invalid 64-hex SHA-256 for {recipe} ({filename}) at {tsv_path}:{line_no}: {sha256}")
                 if not filename or filename == "-" or not url or url == "-":
                     raise RuntimeError(f"Missing filename or URL for {recipe} at {tsv_path}:{line_no}")
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+~-]*", filename) or filename.endswith(".part") or filename in filenames:
+                    raise RuntimeError(f"Unsafe or duplicate archive filename at {tsv_path}:{line_no}: {filename}")
+                filenames.add(filename)
             elif kind not in ("termux-inline", "ndk-prebuilt-permissive"):
                 raise RuntimeError(f"Unknown source kind '{kind}' at {tsv_path}:{line_no}")
             rows.append(
@@ -120,24 +124,14 @@ def verify_dpkg_coverage(dpkg_pkgs: dict[str, str], rows: list[dict[str, str]]) 
 
 
 def verify_termux_packages_tarball(tp_tar_path: str, rows: list[dict[str, str]]) -> None:
-    if not os.path.isfile(tp_tar_path):
-        return
-    try:
-        with tarfile.open(tp_tar_path, "r:gz") as tf:
-            names = tf.getnames()
-    except tarfile.TarError:
-        # Allows synthetic small non-tar fixtures when AGYDROID_SKIP_TERMUX_TAR_INSPECTION=1 in unit tests
-        if os.environ.get("AGYDROID_SKIP_TERMUX_TAR_INSPECTION") == "1":
-            return
-        raise
+    with tarfile.open(tp_tar_path, "r:gz") as tf:
+        names = [entry.name for entry in tf if entry.isfile()]
 
     rel_paths = set()
     for n in names:
         if "/" in n:
             rel_paths.add(n.split("/", 1)[1])
     if not any(p.startswith("packages/") for p in rel_paths):
-        if os.environ.get("AGYDROID_SKIP_TERMUX_TAR_INSPECTION") == "1":
-            return
         raise RuntimeError(f"termux-packages archive {tp_tar_path} does not contain packages/ directory")
 
     needed_recipes = sorted({r["recipe"] for r in rows})
@@ -311,16 +305,10 @@ def main() -> int:
 
     rows = parse_lock_tsv(lock_tsv)
 
-    dpkg_count = 0
-    if os.path.isfile(bootstrap_zip):
-        dpkg_pkgs = parse_dpkg_status_from_zip(bootstrap_zip)
-        dpkg_count = len(dpkg_pkgs)
-        verify_dpkg_coverage(dpkg_pkgs, rows)
-        print(f"[OK] Verified 100% bootstrap dpkg coverage ({dpkg_count} binary packages across {len({r['recipe'] for r in rows})} recipes)")
-    elif os.environ.get("AGYDROID_ALLOW_MISSING_BOOTSTRAP_ZIP") == "1":
-        print("[INFO] Skipping bootstrap zip dpkg check (AGYDROID_ALLOW_MISSING_BOOTSTRAP_ZIP=1)")
-    else:
-        raise RuntimeError(f"Missing bootstrap archive for source coverage verification: {bootstrap_zip}")
+    dpkg_pkgs = parse_dpkg_status_from_zip(bootstrap_zip)
+    dpkg_count = len(dpkg_pkgs)
+    verify_dpkg_coverage(dpkg_pkgs, rows)
+    print(f"[OK] Verified 100% bootstrap dpkg coverage ({dpkg_count} binary packages across {len({r['recipe'] for r in rows})} recipes)")
 
     verify_termux_packages_tarball(tp_tar, rows)
 

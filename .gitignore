@@ -30,6 +30,9 @@ signing.properties
 *.p12
 *.pfx
 *.key
+*.pkcs12
+*.p8
+*.sha256
 
 # Dynamically staged binary assets (fetched & verified via scripts/CI; APK never bundles closed-source agy)
 app/src/main/assets/bootstrap-aarch64.zip

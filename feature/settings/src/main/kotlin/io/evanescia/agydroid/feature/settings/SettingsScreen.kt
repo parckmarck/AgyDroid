@@ -34,6 +34,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,6 +55,13 @@ import io.evanescia.agydroid.core.designsystem.EvanesciaScreenBackdrop
 import io.evanescia.agydroid.core.designsystem.FeiyingBladeButton
 import io.evanescia.agydroid.core.designsystem.FeiyingCard
 import io.evanescia.agydroid.core.designsystem.FeiyingOutlinedButton
+import io.evanescia.agydroid.core.device.DeviceControlRouter
+import io.evanescia.agydroid.core.device.service.AgyAccessibilityService
+import io.evanescia.agydroid.core.device.service.EmergencyStopOverlay
+import io.evanescia.agydroid.core.runtime.StopTriggerSource
+import io.evanescia.agydroid.core.device.driver.ShizukuDriver
+import io.evanescia.agydroid.core.mcp.DeviceToolRegistry
+import io.evanescia.agydroid.core.mcp.HostSecurityGuard
 import io.evanescia.agydroid.core.runtime.AgyAuthManager
 import io.evanescia.agydroid.core.runtime.ModelAndEffortCatalog
 import io.evanescia.agydroid.core.runtime.PowerKeepAliveHelper
@@ -70,7 +78,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun SettingsScreen(
     runtimeEnvManager: RuntimeEnvManager,
-    onNavigateToOnboarding: (() -> Unit)? = null,
+    onNavigateToOnboarding: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -134,7 +142,34 @@ fun SettingsScreen(
         mutableStateOf(PowerKeepAliveHelper.areNotificationsEnabled(context))
     }
 
+    // V2 Host MCP & Security Guard state
+    val securityGuard = runtimeEnvManager.hostSecurityGuard
+    var v2Mode by remember { mutableStateOf(securityGuard.currentAuthorizationMode()) }
+    var v2Halted by remember { mutableStateOf(securityGuard.isHalted) }
+    var v2McpEndpointText by remember {
+        mutableStateOf(runtimeEnvManager.localMcpServer.currentEndpoint()?.url?.let(SensitiveLogSanitizer::redact))
+    }
+    var v2BackendSnapshot by remember { mutableStateOf<DeviceControlRouter.BackendStatusSnapshot?>(null) }
+    var v2CustomBlacklist by remember { mutableStateOf(securityGuard.userBlockedPackagesSnapshot()) }
+    var v2CustomPkgInput by remember { mutableStateOf("") }
+    var v2Busy by remember { mutableStateOf(false) }
+    var v2ActionMessage by remember { mutableStateOf<String?>(null) }
+    val connected by AgyAccessibilityService.connectionState.collectAsState()
+    val ballVisible by runtimeEnvManager.emergencyStopOverlay.visible.collectAsState()
+    val stopStats by runtimeEnvManager.emergencyStopTelemetry.stats.collectAsState()
+    var overlayPermission by remember { mutableStateOf(EmergencyStopOverlay.canDrawOverlays(context)) }
+    var ballEnabled by remember { mutableStateOf(secretStore.v2EmergencyOverlayEnabled) }
+    var accessibilityEnabled by remember { mutableStateOf(DeviceControlRouter.isAccessibilityServiceEnabled(context)) }
+    LaunchedEffect(overlayPermission) { runtimeEnvManager.refreshEmergencyOverlay() }
+    LaunchedEffect(connected, accessibilityEnabled) {
+        v2BackendSnapshot = runtimeEnvManager.deviceControlRouter.probeBackendStatus()
+    }
+
     LaunchedEffect(Unit) {
+        // Passive non-privileged check only: never auto-start MCP server or spawn `su` on Settings open!
+        v2BackendSnapshot = runCatching {
+            runtimeEnvManager.deviceControlRouter.probeBackendStatus(allowInteractiveRootProbe = false)
+        }.getOrNull()
         while (true) {
             canRollback = binaryManager.canRollback()
             activeMeta = binaryManager.activeMetadata()
@@ -146,6 +181,12 @@ fun SettingsScreen(
             hasStoragePerm = StorageWorkspaceHelper.hasExternalStoragePermission(context)
             ignoringBatteryOpt = PowerKeepAliveHelper.isIgnoringBatteryOptimizations(context)
             notificationsEnabled = PowerKeepAliveHelper.areNotificationsEnabled(context)
+            v2Mode = securityGuard.currentAuthorizationMode()
+            overlayPermission = EmergencyStopOverlay.canDrawOverlays(context)
+            accessibilityEnabled = DeviceControlRouter.isAccessibilityServiceEnabled(context)
+            v2Halted = securityGuard.isHalted
+            v2McpEndpointText = runtimeEnvManager.localMcpServer.currentEndpoint()?.url?.let(SensitiveLogSanitizer::redact)
+            v2CustomBlacklist = securityGuard.userBlockedPackagesSnapshot()
             delay(1_500L)
         }
     }
@@ -193,9 +234,9 @@ fun SettingsScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             EvanesciaCrestBanner(
-                title = "设置与裁定中枢",
+                title = "设置",
                 subtitle = "管理模型与思考预算、第三方 API 桥接、账号凭据、/sdcard 工作区挂载及系统兼容护栏",
-                badgeText = "EVANESCIA  |  ARBITER SETTINGS",
+                badgeText = "AGYDROID  |  SETTINGS",
             )
 
             // ==================== 1. Model & Thinking Effort Preferences ====================
@@ -488,11 +529,6 @@ fun SettingsScreen(
                         text = "当前认证状态：${authStatus.summary}",
                         style = MaterialTheme.typography.bodyMedium,
                     )
-                    Text(
-                        text = "说明：退出登录将立即关闭常驻 ACP、本地 API 桥接与终端进程，调用 CLI logout 并彻底清除本地 OAuth Token 与加密保存的所有 API Key，默认保留工作区代码与历史会话。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -505,10 +541,8 @@ fun SettingsScreen(
                                 Text("退出登录")
                             }
                         }
-                        if (onNavigateToOnboarding != null) {
-                            FeiyingOutlinedButton(onClick = onNavigateToOnboarding) {
-                                Text("打开配置与登录向导")
-                            }
+                        FeiyingOutlinedButton(onClick = onNavigateToOnboarding) {
+                            Text("打开配置与登录向导")
                         }
                     }
                     authActionMessage?.let { msg ->
@@ -577,7 +611,7 @@ fun SettingsScreen(
                         Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
                             Text("在 proot 中挂载 /sdcard", style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                "开启后追加 -b /storage/emulated/0:/sdcard（需先授予存储权限）",
+                                "允许会话读写共享存储，需要先授予存储权限。",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -601,7 +635,7 @@ fun SettingsScreen(
                                 storageActionMessage = if (checked) {
                                     "已开启 /sdcard 挂载（新建终端标签或下次对话将自动生效）。"
                                 } else {
-                                    "已关闭 /sdcard 挂载，恢复纯私有目录隔离。"
+                                    "已关闭 /sdcard 挂载，新会话默认使用私有工作区。"
                                 }
                             },
                         )
@@ -650,6 +684,285 @@ fun SettingsScreen(
                 }
             }
 
+            // ==================== 4.5 V2 Host MCP Streamable HTTP & Security Blacklist ====================
+            FeiyingCard(
+                accentColor = EvanesciaPalette.SakuraPrimary,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "V2 手机操控（本地 MCP Streamable HTTP）与安全护栏",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = EvanesciaPalette.SakuraSoft,
+                    )
+                    Text(
+                        text = "禁止截屏或操控 AgyDroid、系统授权弹窗和受保护的支付、银行与密码应用。截图只在内存中处理。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        val modeItems = listOf(
+                            HostSecurityGuard.AuthorizationMode.DISABLED to "已关闭 (默认)",
+                            HostSecurityGuard.AuthorizationMode.OBSERVE_ONLY to "仅观察 (截屏/UI树)",
+                            HostSecurityGuard.AuthorizationMode.FULL_CONTROL to "完全控制 (触控/中文输入)",
+                        )
+                        modeItems.forEach { (targetMode, label) ->
+                            FilterChip(
+                                selected = v2Mode == targetMode,
+                                enabled = !v2Busy,
+                                onClick = {
+                                    v2Busy = true
+                                    scope.launch {
+                                        runCatching {
+                                            runtimeEnvManager.configureV2DeviceControlMode(targetMode)
+                                        }.onSuccess { ep ->
+                                            v2Mode = securityGuard.currentAuthorizationMode()
+                                            v2Halted = securityGuard.isHalted
+                                            v2McpEndpointText = ep?.url?.let(SensitiveLogSanitizer::redact)
+                                            v2BackendSnapshot = runCatching {
+                                                runtimeEnvManager.deviceControlRouter.probeBackendStatus(
+                                                    allowInteractiveRootProbe = false,
+                                                )
+                                            }.getOrNull()
+                                            v2ActionMessage = when (targetMode) {
+                                                HostSecurityGuard.AuthorizationMode.DISABLED ->
+                                                    "已关闭 V2 手机操控并停止本地 MCP 监听端口。"
+                                                HostSecurityGuard.AuthorizationMode.OBSERVE_ONLY ->
+                                                    "已开启 V2 仅观察模式（将在对话会话启动时按需拉起本地 MCP 端点）。"
+                                                HostSecurityGuard.AuthorizationMode.FULL_CONTROL ->
+                                                    "已开启 V2 完全控制模式（将在活跃对话轮次中按需拉起并授权本地 MCP 端点）。"
+                                            }
+                                        }.onFailure { err ->
+                                            v2ActionMessage = "切换 V2 模式失败：${SensitiveLogSanitizer.redact(err.message.orEmpty())}"
+                                        }
+                                        v2Busy = false
+                                    }
+                                },
+                                label = { Text(label) },
+                            )
+                        }
+                    }
+
+                    Text(
+                        text = buildString {
+                            append("MCP 端点状态：")
+                            append(
+                                v2McpEndpointText
+                                    ?: if (v2Mode == HostSecurityGuard.AuthorizationMode.DISABLED) {
+                                        "未监听 (关闭态)"
+                                    } else {
+                                        "待命态 (对话会话建立时按需启动)"
+                                    },
+                            )
+                            append("\n熔断器状态：")
+                            append(if (v2Halted) "已触发急停熔断（拒绝一切工具调用）" else "正常守护中（仅活跃提问轮次内开放，单轮上限 ${securityGuard.maxStepsPerTurn} 步）")
+                        },
+                        fontFamily = FontFamily.Monospace,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+
+                    Text(
+                        text = "驱动后端状态：${v2BackendSnapshot?.summaryText() ?: "正在检测驱动能力..."}",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        FeiyingOutlinedButton(
+                            enabled = !v2Busy,
+                            onClick = {
+                                v2Busy = true
+                                scope.launch {
+                                    v2BackendSnapshot = runCatching {
+                                        runtimeEnvManager.deviceControlRouter.probeBackendStatus(
+                                            allowInteractiveRootProbe = false,
+                                        )
+                                    }.getOrNull()
+                                    v2ActionMessage = v2BackendSnapshot?.let { snap ->
+                                        "免提权状态已刷新：Shizuku在线=${snap.shizukuBinderAlive}, Shizuku已授权=${snap.shizukuGranted}, Root状态=${snap.rootProbeState.name}, 无障碍=${snap.accessibilityEnabled}, 无障碍连接=${snap.accessibilityServiceConnected}"
+                                    } ?: "驱动探测未返回结果"
+                                    v2Busy = false
+                                }
+                            },
+                        ) {
+                            Text("刷新状态 (免提权)")
+                        }
+
+                        if (v2Mode != HostSecurityGuard.AuthorizationMode.DISABLED &&
+                            v2BackendSnapshot?.shizukuGranted != true
+                        ) {
+                            FeiyingOutlinedButton(
+                                enabled = !v2Busy,
+                                onClick = {
+                                    v2Busy = true
+                                    scope.launch {
+                                        v2BackendSnapshot = runCatching {
+                                            runtimeEnvManager.deviceControlRouter.probeBackendStatus(
+                                                allowInteractiveRootProbe = true,
+                                            )
+                                        }.getOrNull()
+                                        v2ActionMessage = if (v2BackendSnapshot?.rootGranted == true) {
+                                            "Root (su) 权限验证通过，已就绪。"
+                                        } else {
+                                            "未获得 Root (su) 权限，请在 Magisk / KernelSU / APatch 中授权或改用 Shizuku。"
+                                        }
+                                        v2Busy = false
+                                    }
+                                },
+                            ) {
+                                Text("检测 Root (su) 权限")
+                            }
+                        }
+
+                        if (v2BackendSnapshot?.shizukuBinderAlive == true && v2BackendSnapshot?.shizukuGranted != true) {
+                            FeiyingBladeButton(
+                                onClick = {
+                                    val requested = ShizukuDriver.requestPermissionIfAlive()
+                                    v2ActionMessage = if (requested) {
+                                        "已发起 Shizuku 授权请求，请在弹窗中点击允许后刷新探测。"
+                                    } else {
+                                        "无法发起 Shizuku 授权，请确认 Shizuku 服务正在运行且版本 >= v11。"
+                                    }
+                                },
+                            ) {
+                                Text("申请 Shizuku 授权")
+                            }
+                        }
+
+                        if (v2Halted) {
+                            FeiyingBladeButton(
+                                onClick = {
+                                    runtimeEnvManager.resetEmergencyHalt()
+                                    v2Halted = securityGuard.isHalted
+                                    v2ActionMessage = "已解除本地熔断器锁定。"
+                                },
+                            ) {
+                                Text("复位急停熔断器")
+                            }
+                        } else if (v2Mode != HostSecurityGuard.AuthorizationMode.DISABLED) {
+                            FeiyingBladeButton(
+                                isDanger = true,
+                                onClick = {
+                                    scope.launch {
+                                        val metrics = runtimeEnvManager.executeThreeTierEmergencyStop(triggerSource = StopTriggerSource.SETTINGS_UI)
+                                        v2Halted = securityGuard.isHalted
+                                        v2ActionMessage = if (metrics.driverCancelSucceeded) {
+                                            "已触发三级急停：本地熔断 ${metrics.guardHaltLatencyMs}ms，驱动取消 ${metrics.driverKillLatencyMs}ms（总本地急停 ${metrics.totalLocalStopMs}ms）。"
+                                        } else "已熔断，部分驱动取消失败：${metrics.driverCancelError}"
+                                    }
+                                },
+                            ) {
+                                Text("立即触发急停熔断")
+                            }
+                        }
+                    }
+
+                    val statusStyle = MaterialTheme.typography.bodySmall
+                    val metricsStyle = statusStyle.copy(fontFamily = FontFamily.Monospace)
+                    Text("无障碍兜底：${if (accessibilityEnabled) "系统已启用" else "系统未启用"} · ${if (connected) "服务已连接" else "服务未连接"}", style = statusStyle)
+                    Text(if (Build.VERSION.SDK_INT >= 30) "支持内存截屏、UI 树和操作" else "API 28–29：仅 UI 树和操作，不支持无障碍截屏", style = statusStyle)
+                    FeiyingOutlinedButton(onClick = { EmergencyStopOverlay.openAccessibilitySettings(context) }) { Text("打开无障碍设置") }
+                    if (Build.VERSION.SDK_INT >= 33 && !accessibilityEnabled) {
+                        Surface(color = MaterialTheme.colorScheme.tertiaryContainer) {
+                            Column(Modifier.padding(12.dp)) {
+                                Text("侧载应用的无障碍开关若置灰，请在应用信息右上角菜单选择“允许受限设置”。", style = statusStyle)
+                                TextButton(onClick = { PowerKeepAliveHelper.openAppDetailsSettings(context) }) { Text("打开应用信息") }
+                            }
+                        }
+                    }
+                    Text("全局悬浮急停球 · ${if (overlayPermission) "已授权" else "未授权"} · ${if (ballVisible) "已显示" else "未显示"}", style = statusStyle)
+                    if (overlayPermission) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("启用急停球", Modifier.weight(1f), style = statusStyle)
+                            Switch(colors = switchColors, checked = ballEnabled, onCheckedChange = {
+                                runtimeEnvManager.setEmergencyOverlayEnabled(it)
+                                ballEnabled = it
+                            })
+                        }
+                    } else FeiyingOutlinedButton(onClick = { EmergencyStopOverlay.openOverlayPermissionSettings(context) }) { Text("授予悬浮窗权限") }
+                    stopStats.lastEvent?.let { last ->
+                        Text("最近急停 ${last.triggerSource}：熔断 ${last.guardHaltLatencyMs}ms · 清队列 ${last.mcpAbortLatencyMs}ms · 驱动 ${last.driverKillLatencyMs}ms", style = metricsStyle)
+                        val status = when {
+                            !last.driverCancelSucceeded -> "驱动取消失败"
+                            last.withinLocalSla500Ms -> "达标"
+                            else -> "超时"
+                        }
+                        Text("本地 ${last.totalLocalStopMs}ms（$status） · ACP ${last.acpOutcome} ${last.acpCancelLatencyMs}ms", style = metricsStyle)
+                        Text("最近 P50 ${stopStats.localStopP50Ms}ms / P95 ${stopStats.localStopP95Ms}ms · 累计最大 ${stopStats.localStopMaxMs}ms · 达标率 ${"%.1f".format(stopStats.slaPassRate * 100)}%", style = metricsStyle)
+                    } ?: Text("尚无急停延迟记录", style = metricsStyle)
+
+                    Text(
+                        text = "自定义追加敏感应用黑名单（内置 ${HostSecurityGuard.HARDCODED_PROTECTED_PACKAGES.size} 个核心保护包名不可移除）",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = EvanesciaPalette.ArbiterGoldBright,
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        OutlinedTextField(
+                            value = v2CustomPkgInput,
+                            onValueChange = { v2CustomPkgInput = it },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            label = { Text("输入追加拦截包名 (如 com.tencent.mm)") },
+                        )
+                        FeiyingOutlinedButton(
+                            enabled = v2CustomPkgInput.isNotBlank(),
+                            onClick = {
+                                val candidate = v2CustomPkgInput.trim()
+                                if (!DeviceToolRegistry.isValidAndroidPackageName(candidate)) {
+                                    v2ActionMessage = "包名格式无效：$candidate（示例：com.example.app）"
+                                } else {
+                                    v2CustomBlacklist = runtimeEnvManager.updateV2UserBlockedPackages(
+                                        v2CustomBlacklist + candidate,
+                                    )
+                                    v2CustomPkgInput = ""
+                                    v2ActionMessage = "已将 $candidate 加入宿主敏感包名黑名单（即时生效）。"
+                                }
+                            },
+                        ) {
+                            Text("添加")
+                        }
+                    }
+
+                    if (v2CustomBlacklist.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            v2CustomBlacklist.sorted().forEach { pkg ->
+                                FilterChip(
+                                    selected = true,
+                                    onClick = {
+                                        v2CustomBlacklist = runtimeEnvManager.updateV2UserBlockedPackages(
+                                            v2CustomBlacklist - pkg,
+                                        )
+                                        v2ActionMessage = "已移除自定义黑名单包名：$pkg"
+                                    },
+                                    label = { Text("$pkg  ✕") },
+                                )
+                            }
+                        }
+                    }
+
+                    v2ActionMessage?.let { msg ->
+                        Text(text = msg, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+
             // ==================== 5. agy Binary Health Check & One-Tap Rollback ====================
             FeiyingCard(
                 accentColor = EvanesciaPalette.ArbiterGold,
@@ -688,10 +1001,11 @@ fun SettingsScreen(
                             onClick = {
                                 binaryChecking = true
                                 scope.launch {
-                                    val check = binaryManager.verifyInstalledBinaryOrRollback()
+                                    binaryActionMessage = runCatching {
+                                        binaryManager.verifyInstalledBinaryOrRollback().message
+                                    }.getOrElse { "自检失败：${SensitiveLogSanitizer.redact(it.message.orEmpty())}" }
                                     canRollback = binaryManager.canRollback()
                                     activeMeta = binaryManager.activeMetadata()
-                                    binaryActionMessage = check.message
                                     binaryChecking = false
                                 }
                             },
@@ -701,18 +1015,16 @@ fun SettingsScreen(
                         FeiyingBladeButton(
                             enabled = canRollback && !binaryChecking,
                             onClick = {
+                                binaryChecking = true
                                 scope.launch {
-                                    runtimeEnvManager.acpSessionController.stopSessionAndProcessGroup(
-                                        reason = "正在回滚 agy.bak...",
-                                    )
-                                    val ok = binaryManager.rollbackToBackup()
+                                    binaryActionMessage = runCatching {
+                                        controller.stopSessionAndProcessGroup(reason = "正在恢复上一版本...")
+                                        if (binaryManager.rollbackToBackup()) "已恢复上一可用版本。"
+                                        else "未找到可用的 agy.bak 备份。"
+                                    }.getOrElse { "回滚失败：${SensitiveLogSanitizer.redact(it.message.orEmpty())}" }
                                     canRollback = binaryManager.canRollback()
                                     activeMeta = binaryManager.activeMetadata()
-                                    binaryActionMessage = if (ok) {
-                                        "已成功从 agy.bak 一键回滚恢复可用版本。"
-                                    } else {
-                                        "回滚失败：未找到有效的 agy.bak 备份文件。"
-                                    }
+                                    binaryChecking = false
                                 }
                             },
                         ) {
@@ -1015,7 +1327,7 @@ fun SettingsScreen(
             onDismissRequest = { showLogoutConfirmDialog = false },
             title = { Text("确认退出登录？") },
             text = {
-                Text("退出登录将立即停止常驻 ACP 会话、本地 API 桥接服务与终端会话，调用 CLI logout 并彻底删除本地 OAuth Token 及所有加密保存的 API Key（您的项目代码与历史对话文件将保留）。")
+                Text("将停止聊天和终端，清除本地登录凭据、API Key 与代理配置。项目和历史对话文件会保留。")
             },
             confirmButton = {
                 FeiyingBladeButton(
@@ -1024,8 +1336,8 @@ fun SettingsScreen(
                         showLogoutConfirmDialog = false
                         scope.launch {
                             val logoutRes = authManager.logoutDetailed()
+                            v2Mode = securityGuard.currentAuthorizationMode()
                             if (logoutRes.localPurgeVerified) {
-                                secretStore.onboardingCompleted = false
                                 tpHasSavedKey = false
                             }
                             authStatus = authManager.currentAuthStatus()
@@ -1058,18 +1370,22 @@ fun SettingsScreen(
                     isDanger = true,
                     onClick = {
                         showWipeWorkspaceDialog = false
+                        resetting = true
                         scope.launch {
-                            runtimeEnvManager.acpSessionController.stopSessionAndProcessGroup(
-                                reason = "正在清空工作区数据...",
-                            )
                             resetResult = runCatching {
-                                val res = StorageWorkspaceHelper.clearPrivateWorkspaceAndConversationHistory(
-                                    runtimeEnvManager.paths,
+                                runtimeEnvManager.terminalSessionCleanupHook?.invoke()
+                                controller.stopSessionAndProcessGroup(
+                                    reason = "正在清空工作区数据...",
+                                    forgetSession = true,
                                 )
+                                val res = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                    StorageWorkspaceHelper.clearPrivateWorkspaceAndConversationHistory(runtimeEnvManager.paths)
+                                }
                                 "已清除 ${res.deletedEntries} 项私有工作区与历史会话条目（底座、agy 二进制及软链外部目标已完整保留）。"
                             }.getOrElse { err ->
                                 "清理工作区时发生异常：${SensitiveLogSanitizer.redact(err.message ?: err::class.simpleName.orEmpty())}"
                             }
+                            resetting = false
                         }
                     },
                 ) {

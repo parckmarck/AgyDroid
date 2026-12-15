@@ -29,6 +29,7 @@ shizuku = "13.1.5"
 
 # Testing
 junit4 = "4.13.2"
+androidxTestRunner = "1.6.2"
 
 [libraries]
 # KotlinX
@@ -78,8 +79,9 @@ termux-terminal-emulator = { group = "com.github.termux.termux-app", name = "ter
 shizuku-api = { group = "dev.rikka.shizuku", name = "api", version.ref = "shizuku" }
 shizuku-provider = { group = "dev.rikka.shizuku", name = "provider", version.ref = "shizuku" }
 
-# Unit Testing
+# Unit & Instrumented Testing
 junit4 = { group = "junit", name = "junit", version.ref = "junit4" }
+androidx-test-runner = { group = "androidx.test", name = "runner", version.ref = "androidxTestRunner" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

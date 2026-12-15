@@ -19,6 +19,13 @@ class HostSecurityGuardTest {
 
         val permAttempt = guard.evaluateToolCall("com.android.permissioncontroller")
         assertTrue(permAttempt is HostSecurityGuard.GateVerdict.Denied)
+        assertTrue(guard.verifyInFlightWindowState(
+            toolName = DeviceToolRegistry.TOOL_SCREENSHOT,
+            expectedTurnId = null,
+            foregroundPackages = listOf("com.android.settings"),
+            additionalWindowDescriptors = listOf("com.android.settings/.DeviceAdminAdd"),
+            requireActiveTurn = false,
+        ) is HostSecurityGuard.GateVerdict.Denied)
 
         assertEquals(HostSecurityGuard.GateVerdict.Allowed, guard.evaluateToolCall("com.android.chrome"))
         assertEquals(HostSecurityGuard.GateVerdict.Allowed, guard.evaluateToolCall("com.android.chrome"))
@@ -35,10 +42,9 @@ class HostSecurityGuardTest {
 
         val startNs = System.nanoTime()
         guard.triggerEmergencyHalt()
-        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
-
-        assertTrue("Emergency halt must trip in <= 50ms (was ${elapsedMs}ms)", elapsedMs <= 50L)
         val verdict = guard.evaluateToolCall("com.android.settings")
+        val elapsedNs = System.nanoTime() - startNs
         assertTrue(verdict is HostSecurityGuard.GateVerdict.Denied)
+        assertTrue("Emergency halt and denial must take < 50ms (was ${elapsedNs}ns)", elapsedNs < 50_000_000L)
     }
 }

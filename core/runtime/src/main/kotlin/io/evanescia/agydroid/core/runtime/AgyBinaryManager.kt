@@ -11,6 +11,9 @@ import io.evanescia.agydroid.core.acp.protocol.InitializeResult
 import io.evanescia.agydroid.core.acp.protocol.JsonRpcRequest
 import io.evanescia.agydroid.core.acp.transport.AcpProcessTransport
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import okhttp3.OkHttpClient
@@ -73,10 +76,11 @@ class AgyBinaryManager(
     private val kernelPageSizeProvider: () -> Long = {
         runCatching { Os.sysconf(OsConstants._SC_PAGESIZE) }.getOrDefault(4096L)
     },
-    private val smokeTester: BinarySmokeTester? = null,
+    private val smokeTester: BinarySmokeTester,
     private val allowLoopbackHttpForTesting: Boolean = false,
-    private val smokeTimeoutSeconds: Long = SMOKE_TEST_TIMEOUT_SECONDS,
 ) {
+    private val mutationMutex = Mutex()
+
     @Serializable
     enum class SourceTrustLevel {
         OFFICIAL_HTTPS_HASH_VERIFIED,
@@ -150,11 +154,13 @@ class AgyBinaryManager(
 
     /**
      * Restores `files/bin/agy.bak` ONLY after verifying that the backup binary itself passes
-     * ELF/page-alignment and bootability (`smokeTester` or `--version`) checks.
+     * ELF/page-alignment, version and ACP handshake checks.
      */
     suspend fun rollbackToBackup(
         httpProxyUrl: String? = secretStore.httpProxyUrl,
-    ): Boolean = withContext(Dispatchers.IO) {
+    ): Boolean = mutationMutex.withLock { rollbackLocked(httpProxyUrl) }
+
+    private suspend fun rollbackLocked(httpProxyUrl: String?): Boolean = withContext(Dispatchers.IO) {
         val backup = paths.agyBackupBinary
         if (!backup.isFile || backup.length() <= 0L) return@withContext false
         paths.binDir.mkdirs()
@@ -168,7 +174,7 @@ class AgyBinaryManager(
         fun restorePreviousActiveAfterAbort() {
             if (tempFailed.exists()) {
                 val restoredPrev = runCatching {
-                    moveAtomicallyOrCopy(tempFailed, current)
+                    moveAtomically(tempFailed, current)
                     setOwnerRwxOnly(current)
                     current.isFile && current.length() > 0L && current.canExecute()
                 }.getOrDefault(false)
@@ -187,12 +193,12 @@ class AgyBinaryManager(
             }
 
             if (current.exists()) {
-                safeToDeletePrevCopy = false
-                moveAtomicallyOrCopy(current, tempFailed)
+                current.copyTo(tempFailed)
                 setOwnerRwxOnly(tempFailed)
+                safeToDeletePrevCopy = false
             }
             try {
-                moveAtomicallyOrCopy(tempRestore, current)
+                moveAtomically(tempRestore, current)
                 setOwnerRwxOnly(current)
             } catch (swapErr: Throwable) {
                 restorePreviousActiveAfterAbort()
@@ -205,22 +211,18 @@ class AgyBinaryManager(
             }
             safeToDeletePrevCopy = true
 
-            val bakMeta = secretStore.backupBinaryMetadata
-            if (bakMeta != null) {
-                secretStore.activeBinaryMetadata = bakMeta
-            } else {
-                val restoredSha = runCatching { computeFileHashHex(current, "SHA-256") }.getOrNull()
-                if (!restoredSha.isNullOrBlank()) {
-                    val prev = secretStore.activeBinaryMetadata
-                    secretStore.activeBinaryMetadata = InstalledBinaryMetadata(
-                        version = prev?.version?.takeIf { prev.sha256 == restoredSha } ?: "restored-from-bak",
-                        sha256 = restoredSha,
-                        trustLevel = prev?.trustLevel ?: SourceTrustLevel.OFFICIAL_HTTPS_HASH_VERIFIED,
-                        sourceDescription = "从 agy.bak 回滚恢复",
-                        installedAtEpochMs = System.currentTimeMillis(),
-                    )
-                }
-            }
+            // The terminal shim may have replaced the backup without updating host preferences.
+            val restoredSha = computeFileHashHex(current, "SHA-256")
+            val restoredMeta = listOfNotNull(secretStore.backupBinaryMetadata, secretStore.activeBinaryMetadata)
+                .firstOrNull { it.sha256 == restoredSha } ?: InstalledBinaryMetadata(
+                    version = "restored-from-bak",
+                    sha256 = restoredSha,
+                    trustLevel = SourceTrustLevel.UNVERIFIED_CUSTOM_IMPORT_REQUIRES_RISK_CONSENT,
+                    sourceDescription = "从 agy.bak 回滚恢复",
+                    installedAtEpochMs = System.currentTimeMillis(),
+                )
+            secretStore.activeBinaryMetadata = restoredMeta
+            secretStore.backupBinaryMetadata = restoredMeta
             runCatching { File(paths.runDir, "agy-update-failed.tx").delete() }
             true
         } finally {
@@ -238,78 +240,15 @@ class AgyBinaryManager(
         if (!candidate.isFile || candidate.length() < 4L || !candidate.canExecute()) {
             return false
         }
-        val tester = smokeTester
-        if (tester != null) {
-            return runCatching { tester.runSmokeTest(candidate, httpProxyUrl).passed }.getOrDefault(false)
-        }
-
-        val magic = ByteArray(4)
-        val n = runCatching { candidate.inputStream().use { it.read(magic) } }.getOrDefault(0)
-        if (n < 2) return false
-
-        // Support POSIX `#!` test/shim scripts in unit and on-device sandbox diagnostics
-        // with full timed `--version` + `acp --stdio` (`protocolVersion == 1`) handshake verification.
-        if (magic[0] == '#'.code.toByte() && magic[1] == '!'.code.toByte()) {
-            return verifyScriptCandidateWithAcpHandshake(candidate, smokeTimeoutSeconds)
-        }
-
-        // Otherwise require a valid 64-bit ARM64 ELF compatible with the host page size
-        if (n >= 4 &&
-            magic[0] == 0x7F.toByte() &&
-            magic[1] == 'E'.code.toByte() &&
-            magic[2] == 'L'.code.toByte() &&
-            magic[3] == 'F'.code.toByte()
-        ) {
-            val report = runCatching { ElfAlignmentInspector.inspect(candidate) }.getOrNull() ?: return false
-            return report.isCompatibleWithKernelPageSize(kernelPageSizeProvider())
-        }
-
-        return false
+        return smokeCheck(candidate, httpProxyUrl).passed
     }
 
-    private fun verifyScriptCandidateWithAcpHandshake(
-        candidate: File,
-        timeoutSeconds: Long,
-    ): Boolean {
-        val verOk = runCatching {
-            val pb = ProcessBuilder("/bin/sh", candidate.absolutePath, "--version")
-            pb.environment()["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-            val proc = pb.start()
-            val finished = proc.waitFor(timeoutSeconds, TimeUnit.SECONDS)
-            if (!finished) {
-                proc.destroyForcibly()
-                false
-            } else {
-                proc.exitValue() == 0
-            }
-        }.getOrDefault(false)
-        if (!verOk) return false
-
-        val procGroup = runCatching {
-            ProcessGroupLauncher.startInNewProcessGroup(
-                command = listOf("/bin/sh", candidate.absolutePath, "acp", "--stdio"),
-                environment = mapOf("AGY_CLI_DISABLE_AUTO_UPDATE" to "true"),
-                workingDir = paths.tmpStagingDir.apply { mkdirs() },
-            )
-        }.getOrNull() ?: return false
-
-        return try {
-            val initRes = executeStrictAcpInitializeHandshake(
-                procGroup = procGroup,
-                timeoutSeconds = timeoutSeconds,
-            )
-            runCatching { procGroup.process.outputStream.close() }
-            if (initRes.protocolVersion != AcpMethods.SUPPORTED_PROTOCOL_VERSION) {
-                false
-            } else {
-                val exitedAfterEof = procGroup.process.waitFor(2, TimeUnit.SECONDS)
-                !exitedAfterEof || procGroup.process.exitValue() == 0
-            }
-        } catch (_: Throwable) {
-            false
-        } finally {
-            procGroup.terminateProcessGroup()
-        }
+    private suspend fun smokeCheck(candidate: File, proxy: String?): SmokeTestOutcome = try {
+        smokeTester.runSmokeTest(candidate, proxy)
+    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        SmokeTestOutcome(false, failureReason = SensitiveLogSanitizer.redact(error.message.orEmpty()))
     }
 
     suspend fun fetchOfficialManifest(
@@ -343,13 +282,10 @@ class AgyBinaryManager(
         onProgress: ((downloadedBytes: Long, totalBytes: Long) -> Unit)? = null,
     ): InstallResult = withContext(Dispatchers.IO) {
         val manifest = fetchOfficialManifest(manifestUrl = manifestUrl, httpProxyUrl = httpProxyUrl)
-        enforceHttpsUrl(manifest.url, "官方二进制下载地址")
 
         paths.tmpStagingDir.mkdirs()
-        val downloadFile = File(paths.tmpStagingDir, "agy.download")
-        val stagingFile = File(paths.tmpStagingDir, "agy.staging")
-        downloadFile.delete()
-        stagingFile.delete()
+        val downloadFile = File.createTempFile("agy-download-", null, paths.tmpStagingDir)
+        val stagingFile = File.createTempFile("agy-staging-", null, paths.tmpStagingDir)
 
         try {
             val client = clientFactory(httpProxyUrl)
@@ -370,13 +306,11 @@ class AgyBinaryManager(
 
             manifest.sha256?.trim()?.takeIf { it.isNotEmpty() }?.let { expected256 ->
                 if (!expected256.equals(actualSha256, ignoreCase = true)) {
-                    downloadFile.delete()
                     throw HashVerificationException("SHA-256", expected256, actualSha256)
                 }
             }
             manifest.sha512?.trim()?.takeIf { it.isNotEmpty() }?.let { expected512 ->
                 if (!expected512.equals(actualSha512, ignoreCase = true)) {
-                    downloadFile.delete()
                     throw HashVerificationException("SHA-512", expected512, actualSha512)
                 }
             }
@@ -405,10 +339,8 @@ class AgyBinaryManager(
         sourceLabel: String,
     ): CustomImportCandidate = withContext(Dispatchers.IO) {
         paths.tmpStagingDir.mkdirs()
-        val rawImportTemp = File(paths.tmpStagingDir, "agy.import.raw")
-        val candidateFile = File(paths.tmpStagingDir, "agy.import.candidate")
-        rawImportTemp.delete()
-        candidateFile.delete()
+        val rawImportTemp = File.createTempFile("agy-import-", null, paths.tmpStagingDir)
+        val candidateFile = File.createTempFile("agy-candidate-", null, paths.tmpStagingDir)
 
         try {
             openInput().use { input ->
@@ -457,16 +389,16 @@ class AgyBinaryManager(
             )
         }
 
-        val stagingFile = File(paths.tmpStagingDir, "agy.staging")
-        stagingFile.delete()
+        val stagingFile = File.createTempFile("agy-staging-", null, paths.tmpStagingDir)
         try {
-            moveAtomicallyOrCopy(candidate.candidateFile, stagingFile)
+            moveAtomically(candidate.candidateFile, stagingFile)
             executeFiveStepPipeline(
                 stagingFile = stagingFile,
                 declaredVersion = null,
                 trustLevel = SourceTrustLevel.UNVERIFIED_CUSTOM_IMPORT_REQUIRES_RISK_CONSENT,
                 sourceDescription = "手动本地导入 (${candidate.sourceLabel})",
                 httpProxyUrl = httpProxyUrl,
+                expectedCandidateSha256 = candidate.actualSha256,
             )
         } finally {
             candidate.candidateFile.delete()
@@ -480,10 +412,12 @@ class AgyBinaryManager(
      */
     suspend fun verifyInstalledBinaryOrRollback(
         httpProxyUrl: String? = secretStore.httpProxyUrl,
-    ): HealthCheckOrRollbackResult = withContext(Dispatchers.IO) {
+    ): HealthCheckOrRollbackResult = mutationMutex.withLock { verifyInstalledLocked(httpProxyUrl) }
+
+    private suspend fun verifyInstalledLocked(httpProxyUrl: String?): HealthCheckOrRollbackResult = withContext(Dispatchers.IO) {
         val current = paths.agyBinary
         if (!current.isFile) {
-            if (canRollback() && rollbackToBackup()) {
+            if (rollbackLocked(httpProxyUrl)) {
                 return@withContext HealthCheckOrRollbackResult(
                     healthy = false,
                     rolledBackToBackup = true,
@@ -500,7 +434,7 @@ class AgyBinaryManager(
         val pageSize = kernelPageSizeProvider()
         val elfReport = runCatching { ElfAlignmentInspector.inspect(current) }.getOrNull()
         if (elfReport == null || !elfReport.isCompatibleWithKernelPageSize(pageSize)) {
-            val rolledBack = canRollback() && rollbackToBackup()
+            val rolledBack = rollbackLocked(httpProxyUrl)
             return@withContext HealthCheckOrRollbackResult(
                 healthy = false,
                 rolledBackToBackup = rolledBack,
@@ -512,22 +446,18 @@ class AgyBinaryManager(
             )
         }
 
-        val tester = smokeTester
-        if (tester != null) {
-            val smoke = runCatching { tester.runSmokeTest(current, httpProxyUrl) }
-                .getOrElse { err -> SmokeTestOutcome(passed = false, failureReason = err.message.orEmpty()) }
-            if (!smoke.passed) {
-                val rolledBack = canRollback() && rollbackToBackup()
-                return@withContext HealthCheckOrRollbackResult(
-                    healthy = false,
-                    rolledBackToBackup = rolledBack,
-                    message = if (rolledBack) {
-                        "当前 agy 启动握手自检失败（${smoke.failureReason}），已自动回滚至 agy.bak。"
-                    } else {
-                        "当前 agy 启动握手自检失败（${smoke.failureReason}），且无可用备份。"
-                    },
-                )
-            }
+        val smoke = smokeCheck(current, httpProxyUrl)
+        if (!smoke.passed) {
+            val rolledBack = rollbackLocked(httpProxyUrl)
+            return@withContext HealthCheckOrRollbackResult(
+                healthy = false,
+                rolledBackToBackup = rolledBack,
+                message = if (rolledBack) {
+                    "当前 agy 启动握手自检失败（${smoke.failureReason}），已自动回滚至 agy.bak。"
+                } else {
+                    "当前 agy 启动握手自检失败（${smoke.failureReason}），且无可用备份。"
+                },
+            )
         }
 
         HealthCheckOrRollbackResult(
@@ -543,10 +473,14 @@ class AgyBinaryManager(
         trustLevel: SourceTrustLevel,
         sourceDescription: String,
         httpProxyUrl: String?,
-    ): InstallResult {
+        expectedCandidateSha256: String? = null,
+    ): InstallResult = mutationMutex.withLock {
         // Step 1: Staging permissions & digest
         setOwnerRwxOnly(stagingFile)
         val elfSha256 = computeFileHashHex(stagingFile, "SHA-256")
+        if (expectedCandidateSha256 != null && elfSha256 != expectedCandidateSha256) {
+            throw BinaryValidationException(ValidationStep.DOWNLOAD_OR_EXTRACT, "导入文件已变化，请重新选择并确认")
+        }
 
         // Step 2: Static ELF64 & kernel page alignment inspection
         val pageSize = kernelPageSizeProvider()
@@ -571,30 +505,12 @@ class AgyBinaryManager(
         }
 
         // Step 3: Smoke test (`agy --version` + minimal ACP `initialize` `protocolVersion == 1`, 10s timeout)
-        val tester = smokeTester
-        val smokeOutcome = if (tester != null) {
-            val res = runCatching { tester.runSmokeTest(stagingFile, httpProxyUrl) }
-                .getOrElse { err ->
-                    SmokeTestOutcome(
-                        passed = false,
-                        failureReason = err.message ?: err::class.simpleName.orEmpty(),
-                    )
-                }
-            if (!res.passed) {
-                stagingFile.delete()
-                val restored = restoreIfCurrentMissingOrBroken()
-                throw BinaryValidationException(
-                    step = ValidationStep.ACP_SMOKE_TEST,
-                    message = "agy 启动与 ACP 握手自检未通过：${res.failureReason}",
-                    rolledBackToBackup = restored,
-                )
-            }
-            res
-        } else {
-            SmokeTestOutcome(
-                passed = true,
-                versionOutput = declaredVersion ?: "unverified-host-abi",
-                protocolVersion = AcpMethods.SUPPORTED_PROTOCOL_VERSION,
+        val smokeOutcome = smokeCheck(stagingFile, httpProxyUrl)
+        if (!smokeOutcome.passed) {
+            throw BinaryValidationException(
+                step = ValidationStep.ACP_SMOKE_TEST,
+                message = "agy 启动与 ACP 握手自检未通过：${smokeOutcome.failureReason}",
+                rolledBackToBackup = restoreIfCurrentMissingOrBroken(),
             )
         }
 
@@ -602,28 +518,58 @@ class AgyBinaryManager(
         paths.binDir.mkdirs()
         val currentBinary = paths.agyBinary
         val backupBinary = paths.agyBackupBinary
-        var backedUpPrevious = false
         val previousActiveMeta = secretStore.activeBinaryMetadata
-
-        // Never overwrite an existing healthy `agy.bak` with a broken `currentBinary`!
-        if (currentBinary.isFile && verifyCandidateBootable(currentBinary, httpProxyUrl)) {
-            val tempBackup = File(paths.tmpStagingDir, "agy.bak.staging")
-            currentBinary.copyTo(tempBackup, overwrite = true)
-            setOwnerRwxOnly(tempBackup)
-            moveAtomicallyOrCopy(tempBackup, backupBinary)
-            setOwnerRwxOnly(backupBinary)
-            if (previousActiveMeta != null) {
+        val hadCurrent = currentBinary.isFile
+        val backedUpPrevious = hadCurrent && verifyCandidateBootable(currentBinary, httpProxyUrl)
+        // A failed probe may be transient. Keep these bytes private to this transaction,
+        // even if an existing .bak later turns out not to boot.
+        val preSwap = if (hadCurrent && !backedUpPrevious) {
+            File(paths.tmpStagingDir, "agy-pre-swap-${stagingFile.name}")
+        } else null
+        if (hadCurrent) {
+            val tempBackup = File.createTempFile("agy-backup-", null, paths.tmpStagingDir)
+            try {
+                currentBinary.inputStream().use { input -> tempBackup.outputStream().use { input.copyTo(it) } }
+                setOwnerRwxOnly(tempBackup)
+                moveAtomically(tempBackup, preSwap ?: backupBinary)
+            } finally {
+                tempBackup.delete()
+            }
+            if (backedUpPrevious) {
                 secretStore.backupBinaryMetadata = previousActiveMeta
             }
-            backedUpPrevious = true
         }
-        val canRestoreFromBackup = backedUpPrevious || canRollback()
 
+        var swapped = false
         try {
-            moveAtomicallyOrCopy(stagingFile, currentBinary)
+            moveAtomically(stagingFile, currentBinary)
+            swapped = true
             setOwnerRwxOnly(currentBinary)
+            if (!verifyCandidateBootable(currentBinary, httpProxyUrl)) {
+                throw IOException("最终安装路径启动与 ACP 握手自检未通过")
+            }
         } catch (swapErr: Throwable) {
-            val restored = if (canRestoreFromBackup) rollbackToBackup(httpProxyUrl) else false
+            val restored = withContext(NonCancellable) {
+                val restoredBackup = canRollback() && runCatching { rollbackLocked(httpProxyUrl) }
+                    .onFailure(swapErr::addSuppressed).getOrDefault(false)
+                when {
+                    restoredBackup -> {
+                        preSwap?.delete()
+                        true
+                    }
+                    preSwap != null -> runCatching {
+                        // Keep the only recovery copy on disk if the restore rename itself fails.
+                        moveAtomically(preSwap, currentBinary)
+                        setOwnerRwxOnly(currentBinary)
+                        true
+                    }.onFailure(swapErr::addSuppressed).getOrDefault(false)
+                    else -> {
+                        if (swapped && !hadCurrent) currentBinary.delete()
+                        false
+                    }
+                }
+            }
+            if (swapErr is kotlinx.coroutines.CancellationException) throw swapErr
             throw BinaryValidationException(
                 step = ValidationStep.ATOMIC_SWAP,
                 message = "原子替换 agy 二进制失败：${swapErr.message}",
@@ -631,6 +577,7 @@ class AgyBinaryManager(
                 cause = swapErr,
             )
         }
+        preSwap?.delete()
 
         val resolvedVersion = declaredVersion
             ?.takeIf { it.isNotBlank() }
@@ -646,7 +593,7 @@ class AgyBinaryManager(
         )
         secretStore.activeBinaryMetadata = newMeta
 
-        return InstallResult(
+        InstallResult(
             metadata = newMeta,
             elfReport = elfReport,
             smokeOutcome = smokeOutcome,
@@ -659,7 +606,7 @@ class AgyBinaryManager(
             // Existing working binary is still intact on disk; no overwrite occurred.
             return false
         }
-        return canRollback() && rollbackToBackup()
+        return rollbackLocked(secretStore.httpProxyUrl)
     }
 
     private fun enforceHttpsUrl(rawUrl: String, label: String) {
@@ -687,6 +634,11 @@ class AgyBinaryManager(
          */
         fun createProotSmokeTester(runtimeEnvManager: RuntimeEnvManager): BinarySmokeTester =
             BinarySmokeTester { stagingBinary, httpProxyUrl ->
+                // Backups made by the terminal shim have not passed the host install pipeline.
+                val pageSize = Os.sysconf(OsConstants._SC_PAGESIZE)
+                if (!ElfAlignmentInspector.inspect(stagingBinary).isCompatibleWithKernelPageSize(pageSize)) {
+                    return@BinarySmokeTester SmokeTestOutcome(false, failureReason = "ELF 架构或页对齐不兼容")
+                }
                 val primaryAbi = Build.SUPPORTED_ABIS.firstOrNull().orEmpty()
                 if (primaryAbi != "arm64-v8a") {
                     return@BinarySmokeTester SmokeTestOutcome(
@@ -781,7 +733,7 @@ class AgyBinaryManager(
                 expectedRequestId = expectedRequestId,
             )
 
-        private fun executeStrictAcpInitializeHandshake(
+        internal fun executeStrictAcpInitializeHandshake(
             procGroup: ProcessGroupLauncher.ManagedProcessGroup,
             timeoutSeconds: Long,
             requestId: Long = 1L,
@@ -1150,34 +1102,20 @@ class AgyBinaryManager(
             return m?.groupValues?.getOrNull(1)
         }
 
-        private fun moveAtomicallyOrCopy(source: File, target: File) {
+        private fun moveAtomically(source: File, target: File) {
             target.parentFile?.mkdirs()
-            runCatching {
-                Files.move(
-                    source.toPath(),
-                    target.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                    StandardCopyOption.ATOMIC_MOVE,
-                )
-            }.recoverCatching {
-                Files.move(
-                    source.toPath(),
-                    target.toPath(),
-                    StandardCopyOption.REPLACE_EXISTING,
-                )
-            }.onFailure {
-                source.copyTo(target, overwrite = true)
-                source.delete()
-            }
+            // Both paths are on the same private filesystem. Never truncate a working binary
+            // or its only backup to recover from a failed rename.
+            Files.move(source.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
         }
 
         private fun setOwnerRwxOnly(file: File) {
-            runCatching {
+            try {
                 Files.setPosixFilePermissions(file.toPath(), PosixFilePermissions.fromString("rwx------"))
-            }.onFailure {
-                file.setReadable(true, true)
-                file.setWritable(true, true)
-                file.setExecutable(true, true)
+            } catch (_: UnsupportedOperationException) {
+                if (!file.setReadable(true, true) || !file.setWritable(true, true) || !file.setExecutable(true, true)) {
+                    throw IOException("无法设置 agy 文件权限")
+                }
             }
         }
     }

@@ -261,7 +261,7 @@ class Phase4ReviewRegressionTest {
         val binaryManager = AgyBinaryManager(
             paths = paths,
             secretStore = InMemoryRuntimeSecretStore(),
-            smokeTester = null,
+            smokeTester = scriptSmokeTester(paths),
         )
         // Corrupt `bin/agy` again -> Kotlin rollback verifies `agy.bak` boots and restores v1
         realAgy.writeText("#!/bin/sh\nexit 2\n", StandardCharsets.UTF_8)
@@ -376,7 +376,7 @@ class Phase4ReviewRegressionTest {
         // Step 3B: Settings Kotlin `AgyBinaryManager.rollbackToBackup()` ALSO restores v1 and verifies ACP v1 handshake
         badV2File.copyTo(paths.agyBinary, overwrite = true)
         paths.agyBinary.setExecutable(true)
-        val binaryManager = AgyBinaryManager(paths = paths, secretStore = InMemoryRuntimeSecretStore(), smokeTester = null)
+        val binaryManager = AgyBinaryManager(paths = paths, secretStore = InMemoryRuntimeSecretStore(), smokeTester = scriptSmokeTester(paths))
         assertTrue("Settings rollbackToBackup must restore v1", binaryManager.rollbackToBackup())
         val (ktRestoredAcpRc, ktRestoredAcpOut, _) = runShimOrBin(paths.agyBinary, stdinText = acpInitLine, args = arrayOf("acp", "--stdio"))
         assertEquals(0, ktRestoredAcpRc)
@@ -490,7 +490,7 @@ class Phase4ReviewRegressionTest {
         // 4. Settings Kotlin `AgyBinaryManager.rollbackToBackup()` ALSO restores v1 cleanly
         wrongIdV2File.copyTo(paths.agyBinary, overwrite = true)
         paths.agyBinary.setExecutable(true)
-        val binaryManager = AgyBinaryManager(paths = paths, secretStore = InMemoryRuntimeSecretStore(), smokeTester = null)
+        val binaryManager = AgyBinaryManager(paths = paths, secretStore = InMemoryRuntimeSecretStore(), smokeTester = scriptSmokeTester(paths))
         assertTrue(binaryManager.rollbackToBackup())
         val (_, ktAcpOut, _) = runShimOrBin(paths.agyBinary, args = arrayOf("acp", "--stdio"))
         assertTrue(ktAcpOut.contains("\"id\":1") && ktAcpOut.contains("\"protocolVersion\":1"))
@@ -623,7 +623,7 @@ class Phase4ReviewRegressionTest {
         // 4. Settings Kotlin `AgyBinaryManager.rollbackToBackup()` ALSO restores v1 cleanly
         badResultShapeV2.copyTo(paths.agyBinary, overwrite = true)
         paths.agyBinary.setExecutable(true)
-        val binaryManager = AgyBinaryManager(paths = paths, secretStore = InMemoryRuntimeSecretStore(), smokeTester = null)
+        val binaryManager = AgyBinaryManager(paths = paths, secretStore = InMemoryRuntimeSecretStore(), smokeTester = scriptSmokeTester(paths))
         assertTrue(binaryManager.rollbackToBackup())
         val (_, ktOut, _) = runShimOrBin(paths.agyBinary, args = arrayOf("acp", "--stdio"))
         assertEquals(
@@ -812,8 +812,7 @@ class Phase4ReviewRegressionTest {
         val binaryManager = AgyBinaryManager(
             paths = paths,
             secretStore = InMemoryRuntimeSecretStore(),
-            smokeTester = null,
-            smokeTimeoutSeconds = 1L,
+            smokeTester = scriptSmokeTester(paths, 1L),
         )
         assertTrue(binaryManager.rollbackToBackup())
         assertTrue(originalGoodDigest.contentEquals(sha256(paths.agyBinary)))
@@ -965,8 +964,7 @@ class Phase4ReviewRegressionTest {
         val binaryManager = AgyBinaryManager(
             paths = paths,
             secretStore = InMemoryRuntimeSecretStore(),
-            smokeTester = null,
-            smokeTimeoutSeconds = 2L,
+            smokeTester = scriptSmokeTester(paths, 2L),
         )
         assertFalse(binaryManager.rollbackToBackup())
         assertTrue(originalActiveDigest.contentEquals(sha256(paths.agyBinary)))
@@ -1079,6 +1077,18 @@ class Phase4ReviewRegressionTest {
             assertFalse(oauthFile.exists())
             assertTrue(partialRes.toUserMessage().contains("CLI 登出命令未确认完成"))
 
+            oauthFile.writeText("temporary")
+            val teardownStore = InMemoryRuntimeSecretStore(geminiApiKey = "temporary")
+            val teardownFailure = AgyAuthManager(
+                paths = paths,
+                secretStore = teardownStore,
+                persistentSessionController = { throw IOException("session failure") },
+            ).logoutDetailed()
+            assertFalse(teardownFailure.localPurgeVerified)
+            assertTrue(teardownFailure.secretsCleared)
+            assertFalse(oauthFile.exists())
+            assertTrue(teardownFailure.toUserMessage().contains("后台会话"))
+
             // 6. Logout when secret store fails to commit: localPurgeVerified=false, logout() throws IOException
             val failingStore = object : RuntimeSecretStore by InMemoryRuntimeSecretStore(
                 geminiApiKey = "AIzaStuckKey123456789",
@@ -1102,6 +1112,35 @@ class Phase4ReviewRegressionTest {
         } finally {
             authManager.thirdPartyBridgeServer.stop()
         }
+    }
+
+    @Test
+    fun `production CLI logout drains stderr before receiving confirmation`() = runBlocking {
+        val appDataDir = tempFolder.newFolder("verbose-logout")
+        val paths = RuntimePaths.fromAppDataDir(appDataDir, "/system/lib64")
+        paths.binDir.mkdirs()
+        paths.agyBinary.writeText(
+            """
+            #!/bin/sh
+            read -r initialize && read -r logout || exit 1
+            head -c 2097152 /dev/zero >&2 || exit 1
+            echo '{"jsonrpc":"2.0","id":2,"result":{}}'
+            """.trimIndent(),
+        )
+        assertTrue(paths.agyBinary.setExecutable(true))
+        RuntimeEnvManager.executeProductionCliLogout(
+            paths = paths,
+            commandBuilder = ProotCommandBuilder(paths),
+            httpProxyUrl = null,
+            primaryAbi = "arm64-v8a",
+            processGroupStarter = {
+                ProcessGroupLauncher.startInNewProcessGroup(
+                    command = listOf("/bin/sh", paths.agyBinary.absolutePath),
+                    environment = emptyMap(),
+                    workingDir = appDataDir,
+                )
+            },
+        )
     }
 
     @Test
@@ -1295,7 +1334,7 @@ class Phase4ReviewRegressionTest {
         }
 
         val store = InMemoryRuntimeSecretStore()
-        val binaryManager = AgyBinaryManager(paths = paths, secretStore = store, smokeTester = null)
+        val binaryManager = AgyBinaryManager(paths = paths, secretStore = store, smokeTester = scriptSmokeTester(paths))
         val controller = AcpSessionController(
             paths = paths,
             commandBuilder = ProotCommandBuilder(paths),
@@ -1428,7 +1467,7 @@ class Phase4ReviewRegressionTest {
             geminiApiKey = "AIzaValidKeyForLogoutRaceTest123456",
             preferredAuthMode = AgyAuthManager.AuthMode.GEMINI_API_KEY,
         )
-        val binaryManager = AgyBinaryManager(paths = paths, secretStore = store, smokeTester = null)
+        val binaryManager = AgyBinaryManager(paths = paths, secretStore = store, smokeTester = scriptSmokeTester(paths))
         val controller = AcpSessionController(
             paths = paths,
             commandBuilder = ProotCommandBuilder(paths),
@@ -1576,9 +1615,12 @@ class Phase4ReviewRegressionTest {
 
         // 3. Offline fixture verification of `scripts/archive-gpl-sources.sh` + `verify-and-archive-bootstrap-sources.py`
         val fixtureDir = tempFolder.newFolder("gpl-fixture")
-        val dummyTar = File(fixtureDir, "sample-src.tar.gz").apply {
-            writeBytes("deterministic-gpl-source-archive".toByteArray(StandardCharsets.UTF_8))
+        File(fixtureDir, "fixture/packages/bash/build.sh").apply {
+            checkNotNull(parentFile).mkdirs()
+            writeText("#!/bin/sh\n")
         }
+        val dummyTar = File(fixtureDir, "sample-src.tar.gz")
+        assertEquals(0, ProcessBuilder("tar", "-czf", dummyTar.absolutePath, "-C", fixtureDir.absolutePath, "fixture").start().waitFor())
         val realSha = MessageDigest.getInstance("SHA-256")
             .digest(dummyTar.readBytes())
             .joinToString("") { "%02x".format(it) }
@@ -1649,7 +1691,6 @@ class Phase4ReviewRegressionTest {
             pb.environment()["AGYDROID_LOCK_FILE_OVERRIDE"] = customLock.absolutePath
             pb.environment()["AGYDROID_BOOTSTRAP_LOCK_OVERRIDE"] = bootLock.absolutePath
             pb.environment()["AGYDROID_BOOTSTRAP_ZIP_OVERRIDE"] = fixtureBootstrapZip.absolutePath
-            pb.environment()["AGYDROID_SKIP_TERMUX_TAR_INSPECTION"] = "1"
             return pb.start().waitFor()
         }
 
@@ -1664,10 +1705,17 @@ class Phase4ReviewRegressionTest {
         // C) Uncovered bootstrap package (`bash` missing from lock TSV) MUST fail non-zero
         val goodLock = writeLockFixture(fileUrl, realSha)
         assertNotEquals(0, runArchiveScript(goodLock, incompleteBootLock, File(fixtureDir, "out-uncovered")))
+        val unsafe = File(fixtureDir, "unsafe.tsv")
+        unsafe.writeText(goodBootLock.readText().replace("bash-5.3.tar.gz", "../escape.tar.gz"))
+        assertNotEquals(0, runArchiveScript(goodLock, unsafe, File(fixtureDir, "out-unsafe")))
+        unsafe.writeText(goodBootLock.readText().repeat(2))
+        assertNotEquals(0, runArchiveScript(goodLock, unsafe, File(fixtureDir, "out-duplicate")))
 
         // D) Pinned valid digests + 100% covered bootstrap manifest succeed and bundle upstream tarball
-        val goodOut = File(fixtureDir, "out-good")
+        val goodOut = File(fixtureDir, "out-good").apply { mkdirs() }
+        File(goodOut, "stale.tar.gz").writeText("prior build")
         assertEquals(0, runArchiveScript(goodLock, goodBootLock, goodOut))
+        assertFalse(File(goodOut, "SOURCE_SHA256SUMS.txt").readText().contains("stale.tar.gz"))
         val manifest = File(goodOut, "GPL_SOURCE_MANIFEST.md").readText(StandardCharsets.UTF_8)
         assertTrue(manifest.contains("52d65a4"))
         assertTrue(manifest.contains(realSha))

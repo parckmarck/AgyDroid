@@ -34,17 +34,23 @@ interface RuntimeSecretStore {
     var onboardingCompleted: Boolean
     var mountSdcardEnabled: Boolean
     var useSdcardWorkspace: Boolean
+    var v2DeviceControlMode: String?
+    var v2UserBlockedPackages: Set<String>
+    var v2EmergencyOverlayEnabled: Boolean
 
     fun clearAuthSecrets() {
         clearAuthSecretsSynchronously()
     }
 
     fun clearAuthSecretsSynchronously(): Boolean {
+        httpProxyUrl = null
         geminiApiKey = null
         thirdPartyApiKey = null
+        v2DeviceControlMode = null
         preferredAuthMode = AgyAuthManager.AuthMode.UNAUTHENTICATED
-        return geminiApiKey == null &&
+        return httpProxyUrl == null && geminiApiKey == null &&
             thirdPartyApiKey == null &&
+            v2DeviceControlMode == null &&
             preferredAuthMode == AgyAuthManager.AuthMode.UNAUTHENTICATED
     }
 }
@@ -62,6 +68,9 @@ class InMemoryRuntimeSecretStore(
     @Volatile override var onboardingCompleted: Boolean = false,
     @Volatile override var mountSdcardEnabled: Boolean = false,
     @Volatile override var useSdcardWorkspace: Boolean = false,
+    @Volatile override var v2DeviceControlMode: String? = null,
+    @Volatile override var v2UserBlockedPackages: Set<String> = emptySet(),
+    @Volatile override var v2EmergencyOverlayEnabled: Boolean = true,
 ) : RuntimeSecretStore
 
 @Suppress("DEPRECATION")
@@ -214,15 +223,42 @@ class AndroidEncryptedSecretStore(
             prefs.edit().putBoolean(KEY_USE_SDCARD_WORKSPACE, value).apply()
         }
 
+    override var v2DeviceControlMode: String?
+        get() = prefs.getString(KEY_V2_DEVICE_CONTROL_MODE, null)?.takeIf { it.isNotBlank() }
+        set(value) {
+            prefs.edit().apply {
+                if (value.isNullOrBlank()) {
+                    remove(KEY_V2_DEVICE_CONTROL_MODE)
+                } else {
+                    putString(KEY_V2_DEVICE_CONTROL_MODE, value.trim())
+                }
+            }.apply()
+        }
+
+    override var v2EmergencyOverlayEnabled: Boolean
+        get() = prefs.getBoolean("v2_emergency_overlay_enabled", true)
+        set(value) { prefs.edit().putBoolean("v2_emergency_overlay_enabled", value).apply() }
+
+    override var v2UserBlockedPackages: Set<String>
+        get() = prefs.getStringSet(KEY_V2_USER_BLOCKED_PACKAGES, emptySet())?.toSet() ?: emptySet()
+        set(value) {
+            val cleaned = value.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+            prefs.edit().putStringSet(KEY_V2_USER_BLOCKED_PACKAGES, cleaned).apply()
+        }
+
     override fun clearAuthSecretsSynchronously(): Boolean {
         val committed = prefs.edit()
+            .remove(KEY_HTTP_PROXY)
             .remove(KEY_GEMINI_API_KEY)
             .remove(KEY_THIRD_PARTY_API_KEY)
+            .remove(KEY_V2_DEVICE_CONTROL_MODE)
             .putString(KEY_AUTH_MODE, AgyAuthManager.AuthMode.UNAUTHENTICATED.name)
             .commit()
         return committed &&
+            httpProxyUrl == null &&
             geminiApiKey == null &&
             thirdPartyApiKey == null &&
+            v2DeviceControlMode == null &&
             preferredAuthMode == AgyAuthManager.AuthMode.UNAUTHENTICATED
     }
 
@@ -240,5 +276,7 @@ class AndroidEncryptedSecretStore(
         private const val KEY_ONBOARDING_COMPLETED = "onboarding_completed"
         private const val KEY_MOUNT_SDCARD_ENABLED = "mount_sdcard_enabled"
         private const val KEY_USE_SDCARD_WORKSPACE = "use_sdcard_workspace"
+        private const val KEY_V2_DEVICE_CONTROL_MODE = "v2_device_control_mode"
+        private const val KEY_V2_USER_BLOCKED_PACKAGES = "v2_user_blocked_packages"
     }
 }

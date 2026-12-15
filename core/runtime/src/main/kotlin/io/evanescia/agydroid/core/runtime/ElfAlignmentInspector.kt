@@ -62,7 +62,7 @@ object ElfAlignmentInspector {
             val phEntSize = hdr.getShort(54).toInt() and 0xFFFF
             val phNum = hdr.getShort(56).toInt() and 0xFFFF
 
-            if (phOff <= 0L || phEntSize < 56 || phNum <= 0 || phOff + phEntSize.toLong() * phNum > raf.length()) {
+            if (phOff < 64L || phEntSize < 56 || phNum <= 0 || phOff > raf.length() - phEntSize.toLong() * phNum) {
                 return ElfAlignmentReport(file.name, true, machine, emptyList())
             }
 

@@ -62,10 +62,11 @@ class NetworkProbe(
     ) {
         fun detailFor(channel: Channel): ChannelProbeDetail? = details[channel]
 
-        fun toMarkdownSummary(): String = buildString {
-            appendLine("### 四链路独立网络自检报告")
-            appendLine("- **App 代理配置**：`${configuredProxyDisplay ?: "未设置（直连或依赖系统 VPN）"}`")
-            appendLine("- **系统级 VPN (TUN) 状态**：`${if (systemVpnActive) "已开启" else "未检测到"}`")
+        fun toPlainTextSummary(): String = buildString {
+            appendLine("四链路独立网络自检报告")
+            appendLine("App 代理配置：${configuredProxyDisplay ?: "未设置（直连或依赖系统 VPN）"}")
+            appendLine("系统级 VPN (TUN) 状态：${if (systemVpnActive) "已开启" else "未检测到"}")
+            appendLine()
             listOf(
                 Channel.HOST_DOWNLOADER to "链路 A（宿主下载器）",
                 Channel.CLI_PROCESS to "链路 B（proot 内 CLI 进程）",
@@ -74,12 +75,12 @@ class NetworkProbe(
             ).forEach { (ch, title) ->
                 val detail = details[ch]
                 val statusLabel = statusBadge(detail?.status ?: ProbeStatus.UNTESTED)
-                appendLine("- **$title**：$statusLabel ${detail?.summary.orEmpty()}".trimEnd())
+                appendLine("$title：$statusLabel ${detail?.summary.orEmpty()}".trimEnd())
                 if (!detail?.diagnosticHint.isNullOrBlank()) {
-                    appendLine("  - 提示：${detail!!.diagnosticHint}")
+                    appendLine("  提示：${detail!!.diagnosticHint}")
                 }
             }
-        }
+        }.trimEnd()
 
         companion object {
             fun statusBadge(status: ProbeStatus): String = when (status) {

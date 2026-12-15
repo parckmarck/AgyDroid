@@ -13,6 +13,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
@@ -21,7 +22,6 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
@@ -50,14 +50,10 @@ private val mainTabs = listOf(
 )
 
 @Composable
-fun AppNavGraph(
-    runtimeEnvManager: RuntimeEnvManager,
-    startDestination: String = if (runtimeEnvManager.isOnboardingSatisfied()) {
-        AppDestinations.CHAT
-    } else {
-        AppDestinations.ONBOARDING
-    },
-) {
+fun AppNavGraph(runtimeEnvManager: RuntimeEnvManager) {
+    val startDestination = remember(runtimeEnvManager) {
+        if (runtimeEnvManager.isOnboardingSatisfied()) AppDestinations.CHAT else AppDestinations.ONBOARDING
+    }
     val navController = rememberNavController()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
@@ -79,7 +75,7 @@ fun AppNavGraph(
                                 selected = selected,
                                 onClick = {
                                     navController.navigate(tab.route) {
-                                        popUpTo(navController.graph.findStartDestination().id) {
+                                        popUpTo(AppDestinations.CHAT) {
                                             saveState = true
                                         }
                                         launchSingleTop = true
@@ -138,6 +134,7 @@ fun AppNavGraph(
                     runtimeEnvManager = runtimeEnvManager,
                     onNavigateToOnboarding = {
                         navController.navigate(AppDestinations.ONBOARDING) {
+                            popUpTo(AppDestinations.CHAT) { inclusive = true }
                             launchSingleTop = true
                         }
                     },

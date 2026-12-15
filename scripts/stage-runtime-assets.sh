@@ -49,7 +49,7 @@ fetch_verified() {
         fi
     fi
     echo "==> Downloading $label..."
-    curl -fsSL -A "$CURL_UA" --retry 3 -o "$out_file.part" "$url"
+    curl -fsSL --proto '=https' --proto-redir '=https' -A "$CURL_UA" --retry 3 -o "$out_file.part" "$url"
     verify_sha256 "$out_file.part" "$expected_sha" "$label"
     mv -f "$out_file.part" "$out_file"
 }
@@ -57,15 +57,8 @@ fetch_verified() {
 fetch_verified "$TERMUX_BOOTSTRAP_URL" "$TERMUX_BOOTSTRAP_SHA256" "$TMP_DIR/bootstrap-aarch64.zip" "bootstrap-aarch64.zip"
 cp -f "$TMP_DIR/bootstrap-aarch64.zip" "$ASSETS_DIR/bootstrap-aarch64.zip"
 
-echo "==> Fetching Mozilla CA bundle (cacert.pem)..."
-curl -fsSL --retry 3 -o "$TMP_DIR/cacert.pem" "$CURL_CACERT_URL"
-curl -fsSL --retry 3 -o "$TMP_DIR/cacert.pem.sha256" "$CURL_CACERT_SHA256_URL"
-EXPECTED_CA_SHA=$(awk '{print $1; exit}' "$TMP_DIR/cacert.pem.sha256")
-if [ -z "$EXPECTED_CA_SHA" ]; then
-    echo "ERROR: Empty SHA-256 digest from $CURL_CACERT_SHA256_URL" >&2
-    exit 1
-fi
-verify_sha256 "$TMP_DIR/cacert.pem" "$EXPECTED_CA_SHA" "cacert.pem"
+unzip -p "$TMP_DIR/bootstrap-aarch64.zip" etc/tls/cert.pem > "$TMP_DIR/cacert.pem"
+verify_sha256 "$TMP_DIR/cacert.pem" "$CURL_CACERT_SHA256" "cacert.pem"
 cp -f "$TMP_DIR/cacert.pem" "$ASSETS_DIR/cacert.pem"
 
 stage_deb_so() {
@@ -76,25 +69,24 @@ stage_deb_so() {
     dest_so="$5"
 
     if [ -z "$deb_url" ] || [ -z "$deb_sha" ]; then
-        return 0
+        echo "ERROR: Missing URL or SHA-256 for $deb_name" >&2
+        exit 1
     fi
     fetch_verified "$deb_url" "$deb_sha" "$TMP_DIR/$deb_name" "$deb_name"
     EXTRACT_DIR="$TMP_DIR/extract-$deb_name"
     rm -rf "$EXTRACT_DIR"
     mkdir -p "$EXTRACT_DIR"
     (cd "$EXTRACT_DIR" && ar x "$TMP_DIR/$deb_name" && tar -xf data.tar.*)
-    FOUND_SO=$(find "$EXTRACT_DIR" -type f -name "$member_glob" | head -n 1)
-    if [ -z "$FOUND_SO" ]; then
-        echo "ERROR: Could not locate $member_glob inside $deb_name" >&2
+    FOUND_SO=$(find "$EXTRACT_DIR" -type f -name "$member_glob" -print)
+    if [ ! -f "$FOUND_SO" ]; then
+        echo "ERROR: Expected exactly one $member_glob inside $deb_name" >&2
         exit 1
     fi
     cp -f "$FOUND_SO" "$JNILIBS_DIR/$dest_so"
 }
 
 stage_deb_so "${TERMUX_PROOT_DEB_URL:-}" "${TERMUX_PROOT_DEB_SHA256:-}" "proot-aarch64.deb" "proot" "libproot.so"
-if [ -f "$TMP_DIR/extract-proot-aarch64.deb/data/data/com.termux/files/usr/libexec/proot/loader" ]; then
-    cp -f "$TMP_DIR/extract-proot-aarch64.deb/data/data/com.termux/files/usr/libexec/proot/loader" "$JNILIBS_DIR/libproot-loader.so"
-fi
+cp -f "$TMP_DIR/extract-proot-aarch64.deb/data/data/com.termux/files/usr/libexec/proot/loader" "$JNILIBS_DIR/libproot-loader.so"
 stage_deb_so "${TERMUX_LIBTALLOC_DEB_URL:-}" "${TERMUX_LIBTALLOC_DEB_SHA256:-}" "libtalloc-aarch64.deb" "libtalloc.so*" "libtalloc.so"
 stage_deb_so "${TERMUX_SHMEM_DEB_URL:-}" "${TERMUX_SHMEM_DEB_SHA256:-}" "libandroid-shmem-aarch64.deb" "libandroid-shmem.so*" "libandroid-shmem.so"
 

@@ -9,16 +9,22 @@ import io.evanescia.agydroid.core.acp.protocol.AcpMethods
 import io.evanescia.agydroid.core.acp.protocol.ContentBlock
 import io.evanescia.agydroid.core.acp.protocol.McpHttpHeader
 import io.evanescia.agydroid.core.acp.protocol.McpHttpServerEndpoint
+import io.evanescia.agydroid.core.acp.protocol.ParsedSessionUpdate
+import io.evanescia.agydroid.core.acp.protocol.PermissionOption
+import io.evanescia.agydroid.core.acp.protocol.PermissionToolCallDescriptor
+import io.evanescia.agydroid.core.acp.protocol.RequestPermissionParams
 import io.evanescia.agydroid.core.acp.transport.AcpProcessTransport
 import io.evanescia.agydroid.core.acp.transport.JsonRpcConnection
 import io.evanescia.agydroid.core.acp.transport.JsonRpcTimeoutException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -37,6 +43,67 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 
 class Phase3AcpReplayAndRobustnessTest {
+    @Test
+    fun `overlapping approvals are ordered and a stale selection cannot authorize another tool`() = runBlocking {
+        val repo = SessionRepository()
+        repo.onSessionActivated("s", "/work", true)
+        repo.beginUserPromptTurn("run")
+        val params = RequestPermissionParams("s", PermissionToolCallDescriptor("a"),
+            listOf(PermissionOption("allow", "Allow once", "allow_once")))
+        fun ask(id: Int, request: RequestPermissionParams) = async(start = CoroutineStart.UNDISPATCHED) {
+            repo.awaitUserPermissionDecision(JsonPrimitive(id), request, timeoutMs = 2_000)
+        }
+        val first = ask(1, params)
+        val key = repo.uiState.value.pendingPermission!!.requestKey
+        val second = ask(2, params.copy(toolCall = PermissionToolCallDescriptor("b")))
+        assertEquals("a", repo.uiState.value.pendingPermission!!.toolCallId)
+        assertFalse(repo.submitPermissionOption(key, "unknown"))
+        assertTrue(repo.submitPermissionOption(key, "allow"))
+        assertEquals("selected", first.await().outcome.outcome)
+        assertEquals("b", repo.uiState.value.pendingPermission!!.toolCallId)
+        assertFalse(repo.submitPermissionOption(key, "allow"))
+        assertEquals("cancelled", ask(3, params.copy(sessionId = "other")).await().outcome.outcome)
+        val futureKind = PermissionOption("future", "Reject", "unknown")
+        assertEquals("cancelled", ask(5, params.copy(options = listOf(futureKind))).await().outcome.outcome)
+        val duplicate = params.options + PermissionOption("allow", "Reject", "reject_once")
+        assertEquals("cancelled", ask(6, params.copy(options = duplicate)).await().outcome.outcome)
+        repo.markTurnCancelledPreemptively()
+        assertEquals("cancelled", second.await().outcome.outcome)
+        assertEquals("cancelled", ask(4, params).await().outcome.outcome)
+        assertEquals(null, repo.currentSnapshot().pendingPermission)
+        repo.completePromptTurn("cancelled")
+        assertEquals(SessionRepository.TurnPhase.IDLE, repo.uiState.value.turnPhase)
+    }
+
+    @Test
+    fun `history replay keeps attachments and finishes the final answer`() {
+        val repo = SessionRepository()
+        repo.onSessionActivated("s", "/work", true)
+        repo.applySessionUpdate(ParsedSessionUpdate.UserMessageChunk("s", "u", ContentBlock("text", "question")))
+        repo.applySessionUpdate(ParsedSessionUpdate.UserMessageChunk("s", "u", ContentBlock("image", mimeType = "image/png")))
+        repo.applySessionUpdate(ParsedSessionUpdate.AgentMessageChunk("s", "a", ContentBlock("text", "answer")))
+        repo.finishHistoryReplay()
+        val entries = repo.uiState.value.timeline
+        assertEquals(1, (entries.first() as SessionRepository.TimelineEntry.UserMessage).imageSummaries.size)
+        assertFalse((entries.last() as SessionRepository.TimelineEntry.AgentMessage).isStreaming)
+    }
+
+    @Test
+    fun `failed history load restores the previous timeline and cancelled claims cannot submit`() {
+        val repo = SessionRepository()
+        repo.onSessionActivated("original", "/work", true)
+        repo.appendSystemBanner("info", "saved")
+        val previous = repo.currentSnapshot()
+        repo.onSessionActivated("failed", "/other", true)
+        repo.restoreSessionAfterFailedLoad(previous)
+        assertEquals(previous, repo.uiState.value)
+        repo.markPromptTurnClaimed(3)
+        repo.abortClaimedPromptBeforeStart(3)
+        assertFalse(repo.beginUserPromptTurn("late", ownerToken = 3))
+        repo.forgetSession()
+        assertEquals(null, repo.currentSnapshot().activeSessionId)
+        assertTrue(repo.currentSnapshot().timeline.isEmpty())
+    }
 
     @Test
     fun `replays recorded agy 1_5_18 initialize, multimodal prompt, 40ms throttled chunks, tool permission, and history load`() = runBlocking {
@@ -76,7 +143,7 @@ class Phase3AcpReplayAndRobustnessTest {
         rpc.attach(duplex, testScope)
         val client = AcpClient(rpc)
 
-        // Simulated `agy 1.5.18 acp --stdio` server thread replaying real recorded packets
+        // Replay the recorded handshake, then simulate the remaining session events.
         val serverThread = Thread {
             val reader = clientToAgentIn.bufferedReader(StandardCharsets.UTF_8)
             // Emit real non-JSON Android timezone initialization log onto stderr to verify isolation
@@ -99,9 +166,9 @@ class Phase3AcpReplayAndRobustnessTest {
 
                 when (method) {
                     AcpMethods.INITIALIZE -> {
-                        // Exact recorded initialize response from OnePlus 12 agy 1.5.18
+                        // OnePlus 12 initialize response in docs/compatibility-evidence.md, with the live request ID.
                         sendToClient(
-                            """{"jsonrpc":"2.0","result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"load_session":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"sessionCapabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{}},"auth":{"logout":{}}},"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.18"},"authMethods":[{"id":"oauth-personal","name":"Log in with Google"},{"id":"gemini-api-key","name":"Gemini API key"}]},"id":$id}""",
+                            """{"jsonrpc":"2.0","result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"promptCapabilities":{"image":true,"audio":false,"embeddedContext":true},"sessionCapabilities":{"resume":{},"close":{},"load":{},"list":{},"additionalDirectories":{}},"auth":{"logout":{}}},"agentInfo":{"name":"Antigravity ACP Server","version":"1.5.18"},"authMethods":[{"id":"oauth-personal","name":"Log in with Google"},{"id":"oauth-business","name":"Log in with Gemini Enterprise"},{"id":"gemini-api-key","name":"Gemini API key"},{"id":"agent-platform","name":"Gemini Enterprise Agent Platform"}]},"id":$id}""",
                         )
                     }
 
@@ -179,6 +246,11 @@ class Phase3AcpReplayAndRobustnessTest {
 
         try {
             val initRes = client.initialize()
+            assertEquals("1.5.18", initRes.agentInfo.version)
+            assertEquals(
+                listOf("oauth-personal", "oauth-business", "gemini-api-key", "agent-platform"),
+                initRes.authMethods.map { it.id },
+            )
             repository.onInitialized(initRes, "/workspace", canRollbackBinary = true)
             assertTrue(repository.uiState.value.supportsImageInput)
             assertTrue(repository.uiState.value.supportsHistoryLoad)
@@ -278,6 +350,8 @@ class Phase3AcpReplayAndRobustnessTest {
             permissionApprovalTimeoutMs = 120L, // Fast timeout for unit test
         )
         val repository = SessionRepository(throttleIntervalMs = 0L)
+        repository.onSessionActivated("s1", "/work", true)
+        repository.beginUserPromptTurn("test approval timeout")
         rpc.permissionRequestHandler = JsonRpcConnection.PermissionRequestHandler { reqId, params ->
             repository.awaitUserPermissionDecision(reqId, params, timeoutMs = 120L)
         }

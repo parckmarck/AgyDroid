@@ -9,7 +9,6 @@ import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.net.SocketException
 import java.net.URI
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
@@ -29,7 +28,6 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class OAuthBridgeServer(
     private val loopbackClient: OkHttpClient = OkHttpProxyFactory.buildLoopbackDirectClient(timeoutSeconds = 10L),
-    private val allowHttpAuthUrlForTesting: Boolean = false,
 ) {
     data class OAuthUrlPayload(
         val authUrl: String,
@@ -62,9 +60,8 @@ class OAuthBridgeServer(
     )
 
     private val lock = Any()
-    private var serverSocket: ServerSocket? = null
+    private var listener: LoopbackListener? = null
     private var activeSession: BridgeSession? = null
-    private var acceptThread: Thread? = null
 
     fun currentSession(): BridgeSession? = synchronized(lock) { activeSession }
 
@@ -94,31 +91,10 @@ class OAuthBridgeServer(
             port = socket.localPort,
             token = token,
         )
-        serverSocket = socket
         activeSession = session
-
-        val worker = Thread(
-            {
-                while (!socket.isClosed) {
-                    val client = try {
-                        socket.accept()
-                    } catch (_: SocketException) {
-                        break
-                    } catch (_: IOException) {
-                        continue
-                    }
-                    Thread(
-                        { handleClientConnection(client, session, onAuthUrlReceived) },
-                        "agydroid-oauth-bridge-conn",
-                    ).apply { isDaemon = true; start() }
-                }
-            },
-            "agydroid-oauth-bridge-accept-${session.port}",
-        ).apply {
-            isDaemon = true
-            start()
+        listener = LoopbackListener(socket).apply {
+            start("agydroid-oauth") { client -> handleClientConnection(client, session, onAuthUrlReceived) }
         }
-        acceptThread = worker
         session
     }
 
@@ -127,10 +103,9 @@ class OAuthBridgeServer(
     }
 
     private fun stopInternal() {
-        runCatching { serverSocket?.close() }
-        serverSocket = null
+        listener?.close()
+        listener = null
         activeSession = null
-        acceptThread = null
     }
 
     /**
@@ -140,6 +115,7 @@ class OAuthBridgeServer(
         rawUrl: String,
         activeBridgePort: Int? = currentSession()?.port,
         expectedCallbackPort: Int? = currentSession()?.reportedPayload()?.expectedCallbackPort,
+        expectedState: String? = currentSession()?.reportedPayload()?.expectedState,
     ): ValidatedCallbackUrl {
         val trimmed = rawUrl.trim()
         require(trimmed.isNotEmpty()) { "请粘贴浏览器地址栏中完整的 http://127.0.0.1:... 回调链接" }
@@ -161,6 +137,7 @@ class OAuthBridgeServer(
         }
 
         val port = uri.port
+        require(uri.rawUserInfo == null && uri.rawFragment == null) { "回调链接不能包含账号或片段" }
         if (port !in 1024..65535) {
             throw IllegalArgumentException("回调链接缺少有效本地监听端口 (1024-65535)")
         }
@@ -175,10 +152,11 @@ class OAuthBridgeServer(
 
         val rawQuery = uri.rawQuery.orEmpty()
         val params = parseQueryMap(rawQuery)
+        require(expectedState == null || params["state"] == expectedState) { "回调与当前登录会话不匹配" }
         val hasCode = !params["code"].isNullOrBlank()
         val hasError = !params["error"].isNullOrBlank()
-        if (!hasCode && !hasError) {
-            throw IllegalArgumentException("回调链接缺少 OAuth 授权参数 (code=...)")
+        if (hasCode == hasError) {
+            throw IllegalArgumentException("回调链接的授权参数无效")
         }
 
         val rawPath = uri.rawPath?.takeIf { it.isNotEmpty() } ?: "/"
@@ -197,11 +175,14 @@ class OAuthBridgeServer(
     suspend fun replayManualCallbackUrl(
         rawCallbackUrl: String,
         expectedCallbackPort: Int? = currentSession()?.reportedPayload()?.expectedCallbackPort,
+        expectedState: String? = currentSession()?.reportedPayload()?.expectedState,
     ): CallbackReplayResult = withContext(Dispatchers.IO) {
+        requireNotNull(expectedCallbackPort) { "未识别当前登录的本地回调端口，请重新登录或粘贴授权码" }
         val validated = validateManualCallbackUrl(
             rawUrl = rawCallbackUrl,
             activeBridgePort = currentSession()?.port,
             expectedCallbackPort = expectedCallbackPort,
+            expectedState = expectedState,
         )
 
         val request = Request.Builder()
@@ -253,9 +234,12 @@ class OAuthBridgeServer(
             val path = parts[1].substringBefore('?')
 
             val headers = LinkedHashMap<String, String>()
+            var headerBytes = 0
             while (true) {
-                val line = readAsciiHeaderLine(input) ?: break
+                val line = readAsciiHeaderLine(input) ?: return
                 if (line.isEmpty()) break
+                headerBytes += line.length + 2
+                if (headerBytes > 32 * 1024) return
                 val colon = line.indexOf(':')
                 if (colon > 0) {
                     val key = line.substring(0, colon).trim().lowercase()
@@ -305,7 +289,7 @@ class OAuthBridgeServer(
             }
 
             // Enforce single-use token consumption ONLY once a valid outbound URL is accepted
-            if (!session.tokenConsumed.compareAndSet(false, true)) {
+            if (currentSession() !== session || !session.tokenConsumed.compareAndSet(false, true)) {
                 writeHttpResponse(output, 403, "Forbidden", "single-use bridge token already consumed")
                 return
             }
@@ -319,10 +303,7 @@ class OAuthBridgeServer(
     internal fun parseAndValidateOutboundAuthUrl(rawUrl: String): OAuthUrlPayload {
         val uri = URI(rawUrl.trim())
         val scheme = uri.scheme?.lowercase().orEmpty()
-        val allowedHttpTest = allowHttpAuthUrlForTesting &&
-            scheme == "http" &&
-            OkHttpProxyFactory.isLoopbackHost(uri.host)
-        if (scheme != "https" && !allowedHttpTest) {
+        if (scheme != "https" || uri.host.isNullOrBlank() || uri.rawUserInfo != null) {
             throw SecurityException("Rejected non-HTTPS OAuth authorization URL")
         }
 
@@ -361,15 +342,11 @@ class OAuthBridgeServer(
             val out = LinkedHashMap<String, String>()
             for (pair in rawQuery.split('&')) {
                 if (pair.isEmpty()) continue
-                val eq = pair.indexOf('=')
-                if (eq >= 0) {
-                    val k = URLDecoder.decode(pair.substring(0, eq), StandardCharsets.UTF_8.name())
-                    val v = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8.name())
-                    out[k] = v
-                } else {
-                    val k = URLDecoder.decode(pair, StandardCharsets.UTF_8.name())
-                    out[k] = ""
+                val key = URLDecoder.decode(pair.substringBefore('='), StandardCharsets.UTF_8.name())
+                require(key !in out || key !in setOf("code", "state", "error", "redirect_uri", "key")) {
+                    "认证参数重复"
                 }
+                out[key] = URLDecoder.decode(pair.substringAfter('=', ""), StandardCharsets.UTF_8.name())
             }
             return out
         }
@@ -389,7 +366,7 @@ class OAuthBridgeServer(
                 }
                 sb.append(b.toChar())
             }
-            return sb.toString()
+            throw IOException("HTTP header too long")
         }
 
         private fun writeHttpResponse(
